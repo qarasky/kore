@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -33,6 +34,150 @@ const dockerCollectionWorkers = 4
 // the previous snapshot and says how old it is rather than pretending.
 // Variable so tests can shrink it.
 var dockerCollectionBudget = 20 * time.Second
+
+// dockerInspectRefreshInterval is how often inspect metadata is re-read even
+// when nothing the list response shows has changed. Ports and the start time
+// are fixed for a container's lifetime; health is carried by the list
+// response's Status, so a change there (starting -> healthy, healthy ->
+// unhealthy) triggers a fresh inspect. The periodic refresh covers a daemon
+// that changes something without reflecting it in the list.
+const dockerInspectRefreshInterval = 5 * time.Minute
+
+// Docker polling backs off when no daemon is reachable, the way gpuHealth
+// backs off from a broken nvidia-smi: a host without Docker otherwise globs
+// /run/user/*/docker.sock and scans $PATH for the CLI every ten seconds
+// forever.
+const (
+	dockerBackoffAfterFailures = 3
+	dockerBackoffInterval      = 5 * time.Minute
+)
+
+// dockerHealth tracks consecutive failures, the current backoff and the
+// socket that worked last, so subsequent polls can try it first and the
+// "using X over empty Y" line is logged only when the choice changes.
+var dockerHealth = struct {
+	mu          sync.Mutex
+	consecutive int
+	nextAttempt time.Time
+	lastErr     error
+	socket      string
+}{}
+
+// dockerClientCache keeps one client (and with it one connection pool) per
+// socket path. Rebuilding the transport every ten seconds threw away the
+// keep-alive connections, so every poll paid a fresh Unix-socket dial for the
+// list plus one per worker.
+const dockerClientCacheSize = 8
+
+var dockerClients = struct {
+	mu     sync.Mutex
+	byPath map[string]*dockerClient
+}{byPath: make(map[string]*dockerClient)}
+
+// dockerClientFor returns the persistent client for a socket path, creating
+// it on first use. Evicted clients close their idle connections.
+func dockerClientFor(socketPath string) *dockerClient {
+	dockerClients.mu.Lock()
+	defer dockerClients.mu.Unlock()
+
+	if client, ok := dockerClients.byPath[socketPath]; ok {
+		return client
+	}
+	if len(dockerClients.byPath) >= dockerClientCacheSize {
+		for path, old := range dockerClients.byPath {
+			old.http.CloseIdleConnections()
+			pruneDockerInspectCache(path, nil)
+			delete(dockerClients.byPath, path)
+			break
+		}
+	}
+	client := newDockerClient(socketPath)
+	dockerClients.byPath[socketPath] = client
+	return client
+}
+
+// dockerAttemptDue reports whether the daemon should be polled now.
+func dockerAttemptDue() bool {
+	dockerHealth.mu.Lock()
+	defer dockerHealth.mu.Unlock()
+	return !time.Now().Before(dockerHealth.nextAttempt)
+}
+
+// dockerPreferredSocket is the socket that answered last, tried before full
+// discovery while it keeps working.
+func dockerPreferredSocket() string {
+	dockerHealth.mu.Lock()
+	defer dockerHealth.mu.Unlock()
+	return dockerHealth.socket
+}
+
+// dockerForgetSocket drops a remembered socket (it failed): the next poll
+// runs full discovery again.
+func dockerForgetSocket(socketPath string) {
+	dockerHealth.mu.Lock()
+	if dockerHealth.socket == socketPath {
+		dockerHealth.socket = ""
+	}
+	dockerHealth.mu.Unlock()
+}
+
+// dockerClearSocket forgets the remembered socket whatever it was.
+func dockerClearSocket() {
+	dockerHealth.mu.Lock()
+	dockerHealth.socket = ""
+	dockerHealth.mu.Unlock()
+}
+
+// dockerSelectSocket remembers the socket containers came from and logs only
+// when that choice changes. The old code logged every pass on a rootless
+// host, where an empty system daemon is discovered before the real one.
+func dockerSelectSocket(socketPath string, containers int, emptyFirst string) {
+	dockerHealth.mu.Lock()
+	changed := dockerHealth.socket != socketPath
+	dockerHealth.socket = socketPath
+	dockerHealth.mu.Unlock()
+
+	if !changed || containers == 0 {
+		return
+	}
+	if emptyFirst != "" && emptyFirst != socketPath {
+		log.Printf("docker: using %s (%d containers) over empty %s", socketPath, containers, emptyFirst)
+	} else {
+		log.Printf("docker: using %s (%d containers)", socketPath, containers)
+	}
+}
+
+// dockerNoteFailure records one failed pass and backs off after a few in a
+// row. The last error is kept so a backed-off pass still reports why.
+func dockerNoteFailure(err error) {
+	dockerHealth.mu.Lock()
+	defer dockerHealth.mu.Unlock()
+	dockerHealth.consecutive++
+	dockerHealth.lastErr = err
+	if dockerHealth.consecutive >= dockerBackoffAfterFailures {
+		dockerHealth.nextAttempt = time.Now().Add(dockerBackoffInterval)
+	}
+}
+
+// dockerNoteSuccess clears the failure episode and the backoff.
+func dockerNoteSuccess() {
+	dockerHealth.mu.Lock()
+	dockerHealth.consecutive = 0
+	dockerHealth.nextAttempt = time.Time{}
+	dockerHealth.lastErr = nil
+	dockerHealth.mu.Unlock()
+}
+
+// dockerBackedOffError reports the cached reason while polling is paused.
+func dockerBackedOffError() error {
+	dockerHealth.mu.Lock()
+	defer dockerHealth.mu.Unlock()
+	wait := time.Until(dockerHealth.nextAttempt).Round(time.Second)
+	if dockerHealth.lastErr != nil {
+		return fmt.Errorf("%w (retrying in %s)", dockerHealth.lastErr, wait)
+	}
+	return fmt.Errorf("docker unavailable (retrying in %s)", wait)
+}
 
 // dockerSocketPaths are tried in order. DOCKER_HOST wins when set
 // (unix:// only — TCP daemons are out of scope for v1); then the standard
@@ -135,6 +280,133 @@ var dockerStatsCache = struct {
 	mu   sync.Mutex
 	last map[string]containerCPUSample
 }{last: make(map[string]containerCPUSample)}
+
+// dockerInspectCacheEntry is one container's inspect metadata plus the list
+// fields it was read under. State and the list's health marker decide
+// freshness together with a restart check and the periodic interval: the
+// human-readable "Up 2 hours" half of Status changes as uptime grows and must
+// not force a re-inspect.
+type dockerInspectCacheEntry struct {
+	state       string
+	listHealth  string
+	startedAt   string
+	health      string
+	ports       []string
+	inspectedAt time.Time
+}
+
+// dockerInspectCache is keyed by socket path and container id: two daemons
+// (a system and a rootless one, or DOCKER_HOST changing) can enumerate
+// containers independently, and tests use throwaway sockets.
+var dockerInspectCache = struct {
+	mu   sync.Mutex
+	last map[string]dockerInspectCacheEntry
+}{last: make(map[string]dockerInspectCacheEntry)}
+
+// dockerInspectKey scopes a container id to the daemon that reported it.
+func dockerInspectKey(socketPath, id string) string {
+	return socketPath + "\x00" + id
+}
+
+// dockerListHealth extracts Docker's health marker from a list Status
+// ("Up 3 days (healthy)", "Up 2 minutes (health: starting)"). Empty means the
+// container has no healthcheck or has not reported one yet.
+func dockerListHealth(status string) string {
+	switch {
+	case strings.Contains(status, "(unhealthy)"):
+		return "unhealthy"
+	case strings.Contains(status, "(healthy)"):
+		return "healthy"
+	case strings.Contains(status, "(health: starting)"):
+		return "starting"
+	default:
+		return ""
+	}
+}
+
+// dockerInspectCached returns the cached metadata when it is still safe to
+// use: same list state and health marker, no sign of a restart, and the
+// periodic refresh not yet due.
+func dockerInspectCached(socketPath string, item dockerListItem) (dockerInspectCacheEntry, bool) {
+	dockerInspectCache.mu.Lock()
+	meta, ok := dockerInspectCache.last[dockerInspectKey(socketPath, item.ID)]
+	dockerInspectCache.mu.Unlock()
+	if !ok || meta.state != item.State || meta.listHealth != dockerListHealth(item.Status) {
+		return dockerInspectCacheEntry{}, false
+	}
+	if meta.restarted(item.Status, time.Now()) {
+		return dockerInspectCacheEntry{}, false
+	}
+	if time.Since(meta.inspectedAt) >= dockerInspectRefreshInterval {
+		return dockerInspectCacheEntry{}, false
+	}
+	return meta, true
+}
+
+// restarted reports whether the list's "Up <duration>" is drastically
+// younger than the cached start time. Docker's wording rounds and grows with
+// the container, so normal ageing never looks like a restart; a restart drops
+// it back to seconds. The 5-minute refresh bounds the error for restarts too
+// short to tell apart.
+func (meta dockerInspectCacheEntry) restarted(status string, now time.Time) bool {
+	started, err := time.Parse(time.RFC3339, meta.startedAt)
+	if err != nil || started.Year() < 1970 {
+		// "0001-01-01T00:00:00Z" is Docker's zero value for a container
+		// that never started; it carries no restart information.
+		return false
+	}
+	expected := now.Sub(started).Seconds()
+	if expected <= 0 {
+		return false
+	}
+	listed := parseDockerUpTime(status)
+	return listed > 0 && float64(listed)*2 < expected
+}
+
+// dockerStoreInspect records one successful inspect. Ports are parsed once
+// here; the cached slice is copied before a caller appends to it.
+func dockerStoreInspect(socketPath string, item dockerListItem, insp *dockerInspect) dockerInspectCacheEntry {
+	meta := dockerInspectCacheEntry{
+		state:       item.State,
+		listHealth:  dockerListHealth(item.Status),
+		startedAt:   insp.State.StartedAt,
+		inspectedAt: time.Now(),
+	}
+	// Health is meaningful only while running: a stopped container keeps
+	// its last health status, which would otherwise paint an exited box as
+	// "unhealthy" instead of merely stopped.
+	if insp.State.Status == "running" && insp.State.Health != nil {
+		meta.health = insp.State.Health.Status
+	}
+	for containerPort, bindings := range insp.NetworkSettings.Ports {
+		private := strings.Split(containerPort, "/")[0]
+		if len(bindings) == 0 {
+			meta.ports = append(meta.ports, private)
+			continue
+		}
+		for _, b := range bindings {
+			meta.ports = append(meta.ports, fmt.Sprintf("%s:%s", b.HostPort, private))
+		}
+	}
+
+	dockerInspectCache.mu.Lock()
+	dockerInspectCache.last[dockerInspectKey(socketPath, item.ID)] = meta
+	dockerInspectCache.mu.Unlock()
+	return meta
+}
+
+// pruneDockerInspectCache forgets containers that no longer appear on this
+// socket, so the map cannot grow with container churn.
+func pruneDockerInspectCache(socketPath string, seen map[string]bool) {
+	prefix := socketPath + "\x00"
+	dockerInspectCache.mu.Lock()
+	defer dockerInspectCache.mu.Unlock()
+	for key := range dockerInspectCache.last {
+		if strings.HasPrefix(key, prefix) && !seen[strings.TrimPrefix(key, prefix)] {
+			delete(dockerInspectCache.last, key)
+		}
+	}
+}
 
 // dockerStatsLog and dockerInspectLog log one failure per container per
 // episode: a container that cannot be measured or inspected every ten
@@ -254,8 +526,13 @@ func containerUptime(startedAt string) uint64 {
 // library only. The full docker client library is a large dependency for two
 // GET endpoints, and pinning its API version matrix is its own maintenance
 // burden. If the surface ever grows past list + inspect, revisit.
+//
+// Clients are cached per socket (dockerClientFor): the transport owns the
+// keep-alive pool, so reusing it lets the next poll reuse the connection
+// instead of dialling the Unix socket for every request.
 type dockerClient struct {
-	http *http.Client
+	http   *http.Client
+	socket string
 }
 
 func newDockerClient(socketPath string) *dockerClient {
@@ -263,10 +540,16 @@ func newDockerClient(socketPath string) *dockerClient {
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", socketPath)
 		},
+		// Four workers fetch inspect and stats concurrently; without this
+		// the transport keeps only two idle connections per host and
+		// re-dials the rest every poll.
+		MaxIdleConnsPerHost: dockerCollectionWorkers,
+		IdleConnTimeout:     30 * time.Second,
 	}
 
 	return &dockerClient{
-		http: &http.Client{Transport: transport, Timeout: 10 * time.Second},
+		http:   &http.Client{Transport: transport, Timeout: 10 * time.Second},
+		socket: socketPath,
 	}
 }
 
@@ -282,11 +565,17 @@ func (c *dockerClient) get(ctx context.Context, path string, out any) error {
 	}
 	defer resp.Body.Close()
 
+	// Every response is drained before its body is closed, error paths
+	// included: an undrained body leaves the Unix-socket connection
+	// unusable and the next poll dials again.
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		return fmt.Errorf("docker API %s: %s", path, resp.Status)
 	}
 
-	return json.NewDecoder(resp.Body).Decode(out)
+	err = json.NewDecoder(resp.Body).Decode(out)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	return err
 }
 
 // collectDocker lists containers with state, health, ports and uptime.
@@ -300,15 +589,47 @@ func (c *dockerClient) get(ctx context.Context, path string, out any) error {
 // No stats streaming in v1: per-container CPU/mem needs the stats endpoint
 // held open per container, which is heavier on both ends.
 func collectDocker() ([]Container, error) {
+	if !dockerAttemptDue() {
+		// No daemon answered the last few passes: don't glob
+		// /run/user/*/docker.sock or scan $PATH for the CLI every 10s on a
+		// host that has no Docker. The cached reason is still reported.
+		return nil, dockerBackedOffError()
+	}
+
 	var errs []string
 	var firstSuccess []Container
 	firstPath := ""
+
+	// The socket that answered last is tried before discovery, so a host
+	// with Docker skips the glob and the $PATH scan entirely. DOCKER_HOST
+	// is explicit configuration: when it is set, discovery (which returns
+	// exactly that path) stays authoritative.
+	skipPath := ""
+	if _, explicit := os.LookupEnv("DOCKER_HOST"); !explicit {
+		if preferred := dockerPreferredSocket(); preferred != "" {
+			skipPath = preferred
+			containers, err := collectDockerSocket(preferred)
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", preferred, err))
+				dockerForgetSocket(preferred)
+			} else if len(containers) > 0 {
+				dockerNoteSuccess()
+				dockerSelectSocket(preferred, len(containers), "")
+				return containers, nil
+			} else {
+				firstSuccess, firstPath = containers, preferred
+			}
+		}
+	}
 
 	// Every reachable socket is queried: the first path in discovery order
 	// is often an empty system daemon on rootless boxes, and "reachable"
 	// must not win over "has containers". First non-empty success wins;
 	// otherwise the first success stands; otherwise the ps fallback.
 	for _, socketPath := range dockerSocketPaths() {
+		if skipPath != "" && socketPath == skipPath {
+			continue // already tried above
+		}
 		containers, err := collectDockerSocket(socketPath)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", socketPath, err))
@@ -319,26 +640,31 @@ func collectDocker() ([]Container, error) {
 			firstPath = socketPath
 		}
 		if len(containers) > 0 {
-			if socketPath != firstPath {
-				log.Printf("docker: using %s (%d containers) over empty %s", socketPath, len(containers), firstPath)
-			}
+			dockerNoteSuccess()
+			dockerSelectSocket(socketPath, len(containers), firstPath)
 			return containers, nil
 		}
 	}
 
 	if firstSuccess != nil {
+		dockerNoteSuccess()
+		dockerSelectSocket(firstPath, 0, "")
 		return firstSuccess, nil
 	}
 
 	containers, err := collectDockerPS()
 	if err == nil {
+		dockerNoteSuccess()
+		dockerClearSocket()
 		stats.recordCollectorRecovered("docker")
 		return containers, nil
 	}
 	errs = append(errs, fmt.Sprintf("docker ps: %v", err))
 
+	err = fmt.Errorf("no docker access (%s)", strings.Join(errs, "; "))
+	dockerNoteFailure(err)
 	stats.recordCollectorError("docker")
-	return nil, fmt.Errorf("no docker access (%s)", strings.Join(errs, "; "))
+	return nil, err
 }
 
 // containerDisplayName labels one list entry as well as the entry allows.
@@ -373,8 +699,7 @@ func collectDockerSocket(socketPath string) ([]Container, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), dockerCollectionBudget)
 	defer cancel()
 
-	client := newDockerClient(socketPath)
-	defer client.http.CloseIdleConnections()
+	client := dockerClientFor(socketPath)
 
 	var list []dockerListItem
 	if err := client.get(ctx, "/v1.43/containers/json?all=1", &list); err != nil {
@@ -411,6 +736,7 @@ func collectDockerSocket(socketPath string) ([]Container, error) {
 		return nil, fmt.Errorf("docker collection exceeded %s (%d containers listed)", dockerCollectionBudget, len(list))
 	}
 
+	pruneDockerInspectCache(socketPath, seen)
 	pruneDockerStatsCache(seen)
 	stats.recordCollectorRecovered("docker")
 
@@ -421,9 +747,10 @@ func collectDockerSocket(socketPath string) ([]Container, error) {
 	return out, nil
 }
 
-// collectDockerContainer enriches one list entry: inspect for health, ports
-// and uptime, stats for a running container's CPU/memory. Failures degrade
-// that container, never the whole list.
+// collectDockerContainer enriches one list entry: cached (or freshly
+// inspected) metadata for health, ports and uptime, stats for a running
+// container's CPU/memory. Failures degrade that container, never the whole
+// list.
 func collectDockerContainer(ctx context.Context, client *dockerClient, item dockerListItem) Container {
 	name := containerDisplayName(item)
 	c := Container{
@@ -432,28 +759,29 @@ func collectDockerContainer(ctx context.Context, client *dockerClient, item dock
 		State: item.State,
 	}
 
-	var insp dockerInspect
-	if err := client.get(ctx, "/v1.43/containers/"+item.ID+"/json", &insp); err != nil {
-		dockerInspectLog.fail(item.ID, "warning: docker inspect %s failed (repeats suppressed): %v", name, err)
-	} else {
+	meta, cached := dockerInspectCached(client.socket, item)
+	if cached {
 		dockerInspectLog.ok(item.ID, "")
-		// Health is meaningful only while running: a stopped container
-		// keeps its last health status, which would otherwise paint an
-		// exited box as "unhealthy" instead of merely stopped.
-		if insp.State.Status == "running" && insp.State.Health != nil {
-			c.Health = insp.State.Health.Status
+	} else {
+		var insp dockerInspect
+		if err := client.get(ctx, "/v1.43/containers/"+item.ID+"/json", &insp); err != nil {
+			dockerInspectLog.fail(item.ID, "warning: docker inspect %s failed (repeats suppressed): %v", name, err)
+		} else {
+			dockerInspectLog.ok(item.ID, "")
+			meta = dockerStoreInspect(client.socket, item, &insp)
+			cached = true
 		}
-		c.Uptime = containerUptime(insp.State.StartedAt)
-		for containerPort, bindings := range insp.NetworkSettings.Ports {
-			private := strings.Split(containerPort, "/")[0]
-			if len(bindings) == 0 {
-				c.Ports = append(c.Ports, private)
-				continue
-			}
-			for _, b := range bindings {
-				c.Ports = append(c.Ports, fmt.Sprintf("%s:%s", b.HostPort, private))
-			}
+	}
+
+	if cached {
+		if meta.state == "running" && meta.health != "" {
+			c.Health = meta.health
 		}
+		// StartedAt is fixed for a container's lifetime; deriving uptime
+		// from the cached value every tick keeps it accurate without
+		// re-reading inspect.
+		c.Uptime = containerUptime(meta.startedAt)
+		c.Ports = append(c.Ports, meta.ports...)
 	}
 
 	// CPU/memory stats for running containers, best-effort: a container
@@ -562,14 +890,7 @@ func parseDockerPSLine(line string) Container {
 	}
 
 	status := fields[4]
-	switch {
-	case strings.Contains(status, "(healthy)"):
-		c.Health = "healthy"
-	case strings.Contains(status, "(unhealthy)"):
-		c.Health = "unhealthy"
-	case strings.Contains(status, "(health: starting)"):
-		c.Health = "starting"
-	}
+	c.Health = dockerListHealth(status)
 
 	c.Uptime = parseDockerUpTime(status)
 

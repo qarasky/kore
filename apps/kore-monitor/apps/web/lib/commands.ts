@@ -1,4 +1,4 @@
-import { groupPath } from "@/lib/groups";
+import { groupPaths } from "@/lib/groups";
 import type { Me } from "@/lib/me";
 import type { MonitorSummary } from "@/lib/monitor-types";
 import { NAV_SECTIONS } from "@/lib/nav";
@@ -23,11 +23,13 @@ export interface CommandGroup {
  * Monitors open their own page and servers their Servers page.
  */
 export function buildCommands(monitors: MonitorSummary[], me: Me): CommandGroup[] {
+    // One walk for every group path, not one per monitor (a roster is large).
+    const paths = groupPaths(monitors);
     const entry = (m: MonitorSummary): Command => ({
         id: `monitor-${m.id}`,
         label: m.name,
         href: m.type === "push" ? `/servers/${m.id}` : `/monitors/${m.id}`,
-        keywords: [m.url, m.hostname, groupPath(monitors, m.parent), m.type].filter(
+        keywords: [m.url, m.hostname, m.parent != null ? paths.get(m.parent) : null, m.type].filter(
             (k): k is string => typeof k === "string" && k !== ""
         ),
     });

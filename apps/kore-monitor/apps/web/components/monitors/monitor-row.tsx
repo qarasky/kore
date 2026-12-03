@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, type CSSProperties } from "react";
+import { memo, useState, type CSSProperties } from "react";
 
 import { Checkbox, cn } from "@qarasky/kore-ui";
 
@@ -35,12 +35,13 @@ export interface MonitorRowProps {
     /** Non-zero while this row's status change is highlighted; changes per batch. */
     flashSeq: number;
     calm: boolean;
-    now: number;
 }
 
 /**
  * One monitor row: `[check] [dot] name + quiet target | status word | strip | uptime | menu`.
- * Ping, last check and type replace the target text on hover or focus (CSS only).
+ * Ping, last check and type replace the target text on hover or focus (CSS only);
+ * the relative "checked" time is only computed when the row is actually hovered,
+ * so a 30 s clock tick never re-renders a row that already has its memo.
  */
 export const MonitorRow = memo(function MonitorRow({
     monitor,
@@ -51,7 +52,6 @@ export const MonitorRow = memo(function MonitorRow({
     isCursor,
     flashSeq,
     calm,
-    now,
 }: MonitorRowProps) {
     const actions = useBoardActions();
     const status = statusKeyOf(monitor);
@@ -59,6 +59,9 @@ export const MonitorRow = memo(function MonitorRow({
     const muted = status === "down" && isCovered(monitor);
     const label = muted ? `${STATUS_LABEL[status]} · muted` : STATUS_LABEL[status];
     const items = monitorMenuItems(monitor);
+    // Filled on hover/focus: the detail line is CSS-hidden until then, so the
+    // text is only worth computing when it can be read.
+    const [checked, setChecked] = useState<string | null>(null);
 
     return (
         <RowContextMenu monitorId={monitor.id} items={items}>
@@ -71,6 +74,10 @@ export const MonitorRow = memo(function MonitorRow({
                 data-cursor={isCursor || undefined}
                 data-row-id={monitor.id}
                 style={{ "--depth": depth } as CSSProperties}
+                onPointerEnter={() => setChecked(checkedAgo(monitor.lastCheck, Date.now()))}
+                onPointerLeave={() => setChecked(null)}
+                onFocus={() => setChecked(checkedAgo(monitor.lastCheck, Date.now()))}
+                onBlur={() => setChecked(null)}
                 onClick={(event) => {
                     if ((event.target as HTMLElement).closest("button, input, a, label, [role=checkbox]")) {
                         return;
@@ -106,7 +113,8 @@ export const MonitorRow = memo(function MonitorRow({
                     <span className="board-meta text-meta">
                         <span className="board-meta-rest text-muted/80">{monitorTarget(monitor)}</span>
                         <span className="board-meta-detail text-muted tabular-nums">
-                            {monitor.type} · {formatPing(monitor.ping)} · checked {checkedAgo(monitor.lastCheck, now)}
+                            {monitor.type} · {formatPing(monitor.ping)}
+                            {checked !== null ? ` · checked ${checked}` : null}
                         </span>
                     </span>
                 </div>
@@ -122,7 +130,7 @@ export const MonitorRow = memo(function MonitorRow({
                 >
                     {status === "up" ? "" : label}
                 </span>
-                <HeartbeatStrip strip={strip} name={monitor.name} now={now} calm={calm} />
+                <HeartbeatStrip strip={strip} name={monitor.name} calm={calm} />
                 <span className="text-muted text-meta text-right tabular-nums">{formatUptime(monitor.uptime24h)}</span>
                 <RowMenuButton name={monitor.name} monitorId={monitor.id} items={items} />
             </div>

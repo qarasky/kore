@@ -21,9 +21,9 @@ impl Backups {
         .fetch_all(&self.pool)
         .await?;
 
-        for row in rows {
+        let summaries = self.agent_summaries(&rows, now_ms).await?;
+        for (row, summary) in rows.iter().zip(summaries) {
             let previous = row.alert_state.clone();
-            let summary = self.agent_summary_from_row(row.clone(), now_ms).await?;
             let current = summary.health.clone();
             if current == previous {
                 continue;

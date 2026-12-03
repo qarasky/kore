@@ -15,9 +15,9 @@ import {
 } from "@qarasky/kore-ui";
 import { Activity, Pencil } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 
-import { useBoardData } from "@/components/board/board-data";
+import { useBoardData, useBoardDataActions } from "@/components/board/board-data";
 import { PausedBanner } from "@/components/board/paused-banner";
 import { BackupAgents } from "@/components/fleet/backup-agents";
 import { ContainerRows } from "@/components/fleet/container-rows";
@@ -71,6 +71,15 @@ const TONE_TEXT: Record<string, string> = {
     reboot: "text-status-warn",
 };
 
+/** Staleness is a slow fact: it is re-checked every few seconds, not every second. */
+const STALENESS_TICK_MS = 10_000;
+
+/** "Updated 12s ago", ticking on its own so the page itself does not re-render each second. */
+function SampleAge({ time, stale }: { time: string; stale: boolean }) {
+    const now = useClock(1000);
+    return <>{stale ? `Stale: last sample ${ageOf(time, now)} ago` : `Updated ${ageOf(time, now)} ago`}</>;
+}
+
 /** One block of the page: a heading, then its content in a Card (or bare, when the content brings its own frames). */
 function Section({
     title,
@@ -92,17 +101,16 @@ function Section({
 }
 
 /** Live numbers from the latest sample: CPU with its cores, memory, every disk, GPUs. */
-function LiveMetrics({ sample, interval, now }: { sample: ServerSample | undefined; interval: number; now: number }) {
+const LiveMetrics = memo(function LiveMetrics({ sample, stale }: { sample: ServerSample | undefined; stale: boolean }) {
     if (!sample) {
         return <p className="text-muted">No metrics yet. They appear once the agent pushes its first sample.</p>;
     }
     const { metrics, time } = sample;
-    const stale = isSampleStale(metrics, time, interval, now);
     const gpus = metrics.gpu?.gpus?.length ? metrics.gpu.gpus : metrics.gpu?.available ? [metrics.gpu] : [];
     return (
         <div className="grid gap-4">
             <p className={cn("text-meta", stale ? "text-status-warn" : "text-muted")}>
-                {stale ? `Stale: last sample ${ageOf(time, now)} ago` : `Updated ${ageOf(time, now)} ago`}
+                <SampleAge time={time} stale={stale} />
                 {metrics.host?.hostname ? ` · ${metrics.host.hostname}` : ""}
                 {metrics.load?.avg1 !== undefined ? ` · load ${metrics.load.avg1.toFixed(2)}` : ""}
             </p>
@@ -146,17 +154,17 @@ function LiveMetrics({ sample, interval, now }: { sample: ServerSample | undefin
             </div>
         </div>
     );
-}
+});
 
 /** The agent's own report: version, host uptime, pending updates, disk health and its warning counters. */
-function AgentReport({
+const AgentReport = memo(function AgentReport({
     monitor,
     sample,
     onCleared,
 }: {
     monitor: MonitorSummary;
     sample: ServerSample | undefined;
-    onCleared: () => void;
+    onCleared: () => void | Promise<void>;
 }) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -169,7 +177,7 @@ function AgentReport({
         setError(null);
         try {
             await clearAgentWarnings(monitor.id);
-            onCleared();
+            await onCleared();
         } catch (e) {
             setError(e instanceof Error ? e.message : "Could not clear the warnings.");
         } finally {
@@ -228,10 +236,16 @@ function AgentReport({
             ]}
         />
     );
-}
+});
 
 /** The websites this server hosts, with their status, and the picker to change them. */
-function LinkedWebsites({ monitor, monitors }: { monitor: MonitorSummary; monitors: MonitorSummary[] }) {
+const LinkedWebsites = memo(function LinkedWebsites({
+    monitor,
+    monitors,
+}: {
+    monitor: MonitorSummary;
+    monitors: MonitorSummary[];
+}) {
     const [links, setLinks] = useState<MonitorLinks | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [editing, setEditing] = useState(false);
@@ -337,10 +351,10 @@ function LinkedWebsites({ monitor, monitors }: { monitor: MonitorSummary; monito
             </Dialog>
         </Section>
     );
-}
+});
 
 /** The backup agents linked to this server, their last runs, and downloads. */
-function ServerBackups({ monitorId }: { monitorId: number }) {
+const ServerBackups = memo(function ServerBackups({ monitorId }: { monitorId: number }) {
     const [agents, setAgents] = useState<BackupAgentSummary[]>([]);
     const [runs, setRuns] = useState<Record<string, BackupRunSummary[]>>({});
     const [error, setError] = useState<string | null>(null);
@@ -390,7 +404,7 @@ function ServerBackups({ monitorId }: { monitorId: number }) {
             </p>
         </Section>
     );
-}
+});
 
 /**
  * One server: live numbers, the agent's report, load history, containers,
@@ -403,12 +417,16 @@ export function ServerDetail({
     initial: MonitorSummary;
     initialSample: ServerSample | null;
 }) {
-    const { monitors, reload } = useBoardData();
-    // Freshness keeps counting even while Monitors' Pause holds the roster.
-    const now = useClock(1000);
+    const { monitors } = useBoardData();
+    // The reload callback is stable identity: the sections below can hold their memo.
+    const { reload } = useBoardDataActions();
+    // Staleness keeps counting even while Monitors' Pause holds the roster; the
+    // "12s ago" text ticks in its own leaf.
+    const now = useClock(STALENESS_TICK_MS);
     const monitor = monitors.find((m) => m.id === initial.id) ?? initial;
     const live = useFleetMetrics(useMemo(() => [initial.id], [initial.id]));
     const sample = live.samples.get(initial.id) ?? initialSample ?? undefined;
+    const stale = sample ? isSampleStale(sample.metrics, sample.time, monitor.interval, now) : false;
     // The full record (with its notification links) the form edits; null when closed.
     const [editing, setEditing] = useState<FormInitial | null>(null);
     const [muteError, setMuteError] = useState<string | null>(null);
@@ -484,10 +502,10 @@ export function ServerDetail({
                     </Card>
                 ) : null}
                 <Section title="Now">
-                    <LiveMetrics sample={sample} interval={monitor.interval} now={now} />
+                    <LiveMetrics sample={sample} stale={stale} />
                 </Section>
                 <Section title="Agent">
-                    <AgentReport monitor={monitor} sample={sample} onCleared={() => void reload()} />
+                    <AgentReport monitor={monitor} sample={sample} onCleared={reload} />
                 </Section>
                 <Section title="Load history" framed={false}>
                     <LoadHistory monitorId={monitor.id} />

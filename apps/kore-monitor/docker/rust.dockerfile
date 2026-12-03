@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 ############################################
 # Rust backend image: the API, the check engine and the agent downloads.
 # The web app is its own image (docker/web.dockerfile) behind Caddy
@@ -14,18 +15,23 @@
 ############################################
 
 # Agent build: the Go binary served under /agent/* for installs and updates.
-# Static (CGO off) so it runs on any glibc/musl host. Both architectures are
-# cross-built whatever the builder is; VERSION comes from the one that matches
-# the builder, since an arm64 runner cannot execute the amd64 binary. VERSION
-# is what `superboard version` prints; sha256sums is what install.sh verifies.
-FROM golang:1.27-trixie AS agent
+# Static (CGO off) so it runs on any glibc/musl host. Both binaries are
+# cross-built, so the stage runs on the builder's own platform even when the
+# image is built for another one. VERSION comes from the one that matches the
+# builder, since an arm64 build cannot execute the amd64 binary. VERSION is
+# what `superboard version` prints; sha256sums is what install.sh verifies.
+FROM --platform=$BUILDPLATFORM golang:1.27-trixie AS agent
 WORKDIR /src
 
 COPY superboard/go.mod superboard/go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go mod download
 
 COPY superboard ./
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
         -o /out/superboard-linux-amd64 . \
     && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" \
         -o /out/superboard-linux-arm64 . \
@@ -35,14 +41,18 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
 # Backup agent build: a separate Go module and binary family. These live
 # under /app/backup-agent and never replace the telemetry agent's VERSION or
 # sha256sums.
-FROM golang:1.27-trixie AS backup-agent
+FROM --platform=$BUILDPLATFORM golang:1.27-trixie AS backup-agent
 WORKDIR /src
 
 COPY backup-agent/go.mod backup-agent/go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go mod download
 
 COPY backup-agent ./
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
         -o /out/flatline-backup-linux-amd64 . \
     && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" \
         -o /out/flatline-backup-linux-arm64 . \
@@ -50,12 +60,17 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
     && cd /out && sha256sum flatline-backup-linux-amd64 flatline-backup-linux-arm64 > sha256sums-backup
 
 # Rust build. Dependencies are cached against a dummy crate so source edits
-# do not rebuild the world.
+# do not rebuild the world. BuildKit caches the Cargo registry, git checkouts
+# and the target directory across builds; the final binary is copied out of
+# the target mount because a mounted directory is never part of the layer.
 FROM rust:1.99-trixie AS build
 WORKDIR /app
 
 COPY backend/Cargo.toml backend/Cargo.lock ./
-RUN mkdir src && echo "fn main() {}" > src/main.rs && echo "" > src/lib.rs \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/app/target \
+    mkdir src && echo "fn main() {}" > src/main.rs && echo "" > src/lib.rs \
     && cargo build --release \
     && rm -rf src
 
@@ -66,7 +81,12 @@ COPY backend/migrations migrations
 # images of these files land at /docs/provisioning.md and /agent-install.sh.
 COPY docs/provisioning.md /docs/provisioning.md
 COPY agent-install.sh /agent-install.sh
-RUN touch src/main.rs src/lib.rs && cargo build --release
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/app/target \
+    touch src/main.rs src/lib.rs \
+    && cargo build --release \
+    && cp target/release/koremonitor-backend /usr/local/bin/koremonitor-backend
 
 # Runtime: glibc base matching the build image, curl for the healthcheck,
 # iputils-ping for the ICMP checker.
@@ -95,7 +115,7 @@ ENV DATA_DIR=/app/data \
     KOREMONITOR_AGENT_DIR=/app/agent \
     KOREMONITOR_BACKUP_AGENT_DIR=/app/backup-agent
 
-COPY --from=build /app/target/release/koremonitor-backend /usr/local/bin/koremonitor-backend
+COPY --from=build /usr/local/bin/koremonitor-backend /usr/local/bin/koremonitor-backend
 COPY --from=agent /out /app/agent
 COPY docker/entrypoint.sh /usr/local/bin/koremonitor-entrypoint
 COPY --from=backup-agent /out /app/backup-agent

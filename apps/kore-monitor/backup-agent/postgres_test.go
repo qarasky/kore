@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeSnapshot struct {
@@ -229,6 +230,166 @@ func contains(values []string, wanted string) bool {
 		}
 	}
 	return false
+}
+
+// The dump and the table counts read one exported snapshot. Running them
+// together halves the time the snapshot is held; a sequential implementation
+// deadlocks this test.
+type overlappingSnapshot struct {
+	id            string
+	countsStarted chan struct{}
+	dumpStarted   chan struct{}
+	counts        map[string]int64
+}
+
+func (s *overlappingSnapshot) ID() string { return s.id }
+
+func (s *overlappingSnapshot) Metadata(context.Context) (PostgresMetadata, error) {
+	return PostgresMetadata{
+		ServerVersion: "16.4", ClientVersion: "16.4",
+		Tables: []string{`"public"."items"`},
+	}, nil
+}
+
+func (s *overlappingSnapshot) TableCounts(ctx context.Context, tables []string) (map[string]int64, error) {
+	close(s.countsStarted)
+	select {
+	case <-s.dumpStarted:
+		return s.counts, nil
+	case <-time.After(2 * time.Second):
+		return nil, errors.New("dump did not start while counts ran")
+	}
+}
+
+func (s *overlappingSnapshot) Close() error { return nil }
+
+type overlappingExecutor struct {
+	snapshot *overlappingSnapshot
+}
+
+func (e *overlappingExecutor) OpenSnapshot(context.Context, PostgresSource, string) (PostgresSnapshot, error) {
+	return e.snapshot, nil
+}
+
+func (e *overlappingExecutor) Dump(ctx context.Context, source PostgresSource, database, snapshotID string, output io.Writer) error {
+	close(e.snapshot.dumpStarted)
+	select {
+	case <-e.snapshot.countsStarted:
+		_, err := io.WriteString(output, "dump:"+snapshotID)
+		return err
+	case <-time.After(2 * time.Second):
+		return errors.New("counts did not start while the dump ran")
+	}
+}
+
+func (e *overlappingExecutor) Globals(context.Context, PostgresSource, io.Writer) error {
+	return nil
+}
+
+func TestPostgresCountsAndDumpOverlap(t *testing.T) {
+	spool, err := NewSpool(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := &overlappingSnapshot{
+		id:            "snap-1",
+		countsStarted: make(chan struct{}),
+		dumpStarted:   make(chan struct{}),
+		counts:        map[string]int64{`"public"."items"`: 42},
+	}
+	state := newExportState(Config{Name: "acme"}, "run-1", nowUTC())
+	source := PostgresSource{Container: "pg", User: "postgres", Databases: []string{"portal"}}
+
+	if err := exportPostgresInto(context.Background(), source, spool, state, &overlappingExecutor{snapshot: snapshot}); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.manifest.Postgres) != 1 || state.manifest.Postgres[0].TableCounts[`"public"."items"`] != 42 {
+		t.Fatalf("summaries = %+v", state.manifest.Postgres)
+	}
+	if len(state.files) != 1 {
+		t.Fatalf("files = %+v", state.files)
+	}
+}
+
+// A failing counts query cancels the dump that shares its snapshot, and the
+// snapshot is only closed after both sides have finished.
+type cancellingSnapshot struct {
+	countsStarted  chan struct{}
+	dumpStarted    chan struct{}
+	dumpCancelled  chan struct{}
+	countsFinished chan struct{}
+}
+
+func (s *cancellingSnapshot) ID() string { return "snap-cancel" }
+
+func (s *cancellingSnapshot) Metadata(context.Context) (PostgresMetadata, error) {
+	return PostgresMetadata{ServerVersion: "16", Tables: []string{`"public"."items"`}}, nil
+}
+
+func (s *cancellingSnapshot) TableCounts(ctx context.Context, tables []string) (map[string]int64, error) {
+	close(s.countsStarted)
+	<-s.dumpStarted
+	defer close(s.countsFinished)
+	return nil, errors.New("count query failed")
+}
+
+func (s *cancellingSnapshot) Close() error { return nil }
+
+type cancellingExecutor struct {
+	snapshot *cancellingSnapshot
+}
+
+func (e *cancellingExecutor) OpenSnapshot(context.Context, PostgresSource, string) (PostgresSnapshot, error) {
+	return e.snapshot, nil
+}
+
+func (e *cancellingExecutor) Dump(ctx context.Context, source PostgresSource, database, snapshotID string, output io.Writer) error {
+	close(e.snapshot.dumpStarted)
+	select {
+	case <-e.snapshot.countsStarted:
+	case <-time.After(2 * time.Second):
+		return errors.New("counts did not start")
+	}
+	<-ctx.Done()
+	close(e.snapshot.dumpCancelled)
+	return ctx.Err()
+}
+
+func (e *cancellingExecutor) Globals(context.Context, PostgresSource, io.Writer) error {
+	return nil
+}
+
+func TestPostgresCountFailureCancelsDump(t *testing.T) {
+	spool, err := NewSpool(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := &cancellingSnapshot{
+		countsStarted:  make(chan struct{}),
+		dumpStarted:    make(chan struct{}),
+		dumpCancelled:  make(chan struct{}),
+		countsFinished: make(chan struct{}),
+	}
+	state := newExportState(Config{Name: "acme"}, "run-1", nowUTC())
+	source := PostgresSource{Container: "pg", User: "postgres", Databases: []string{"portal"}}
+
+	err = exportPostgresInto(context.Background(), source, spool, state, &cancellingExecutor{snapshot: snapshot})
+	if err == nil {
+		t.Fatal("a failed count query must fail the export")
+	}
+	if len(state.files) != 0 || spool.Used() != 0 {
+		t.Fatalf("failed export left files: %+v used=%d", state.files, spool.Used())
+	}
+	select {
+	case <-snapshot.dumpCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the dump was not cancelled after the count query failed")
+	}
+	select {
+	case <-snapshot.countsFinished:
+	default:
+		t.Fatal("the snapshot was closed before the counts finished")
+	}
 }
 
 func TestLocalPostgresRunsAsTheDatabaseAccount(t *testing.T) {

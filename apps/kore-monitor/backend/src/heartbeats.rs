@@ -140,12 +140,18 @@ pub async fn prune_batched(
         .format("%Y-%m-%d %H:%M:%S%.3f")
         .to_string();
 
-    // Monitors with anything older than the cutoff (`heartbeats_time_idx`).
-    let monitor_ids: Vec<i64> =
-        sqlx::query_scalar("SELECT DISTINCT monitor_id FROM heartbeats WHERE time < ?")
-            .bind(&cutoff)
-            .fetch_all(pool)
-            .await?;
+    // Monitors with anything older than the cutoff. `EXISTS` probes the
+    // (monitor_id, time DESC, …) index once per monitor instead of the old
+    // `SELECT DISTINCT monitor_id FROM heartbeats WHERE time < ?`, which
+    // scanned every expired row fleet-wide.
+    let monitor_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM monitors m
+          WHERE EXISTS (SELECT 1 FROM heartbeats h WHERE h.monitor_id = m.id AND h.time < ?)
+          ORDER BY m.id",
+    )
+    .bind(&cutoff)
+    .fetch_all(pool)
+    .await?;
 
     let mut deleted = 0;
     for monitor_id in monitor_ids {

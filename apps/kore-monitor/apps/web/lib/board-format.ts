@@ -90,12 +90,18 @@ export function summarySentence(
     return { text: `All ${active} monitor${active === 1 ? "" : "s"} up`, tone: "ok" };
 }
 
+/**
+ * Cached formatters: a strip tooltip used to build an Intl.DateTimeFormat on
+ * every pointer move, which is one of the slowest things a render can do.
+ */
+const TIME_FORMAT = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+const WEEKDAY_FORMAT = new Intl.DateTimeFormat(undefined, { weekday: "short" });
+
 /** Time range line for a strip bucket tooltip, in the viewer's locale. */
 export function bucketRange(info: BucketInfo, nowMs: number): string {
-    const time = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     const sameDay = new Date(info.fromMs).toDateString() === new Date(nowMs).toDateString();
-    const day = sameDay ? "" : `${new Date(info.fromMs).toLocaleDateString([], { weekday: "short" })} `;
-    return `${day}${time(info.fromMs)}–${time(info.toMs)}`;
+    const day = sameDay ? "" : `${WEEKDAY_FORMAT.format(info.fromMs)} `;
+    return `${day}${TIME_FORMAT.format(info.fromMs)}–${TIME_FORMAT.format(info.toMs)}`;
 }
 
 export function bucketSummary(info: BucketInfo): string {

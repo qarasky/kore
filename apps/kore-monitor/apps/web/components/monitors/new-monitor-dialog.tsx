@@ -1,33 +1,10 @@
 "use client";
 
-import { Plus } from "lucide-react";
+import { Dialog, DialogBody, DialogContent } from "@qarasky/kore-ui";
 
-import { Button, Dialog, DialogBody, DialogContent } from "@qarasky/kore-ui";
-
-import { withNewMonitorParams, type NewMonitorPresets } from "@/lib/new-monitor-url";
+import type { NewMonitorPresets } from "@/lib/new-monitor-url";
 
 import { MonitorForm } from "./monitor-form";
-
-/** Open or close the create dialog in place: the URL changes, nothing is fetched. */
-export function setNewMonitorParams(presets: NewMonitorPresets | null): void {
-    window.history.replaceState(
-        null,
-        "",
-        `${window.location.pathname}${withNewMonitorParams(window.location.search, presets)}`
-    );
-}
-
-/** The header's New monitor button. */
-export function NewMonitorButton() {
-    return (
-        <Button variant="primary" size="sm" onClick={() => setNewMonitorParams({})}>
-            <Plus />
-            New monitor
-        </Button>
-    );
-}
-
-export { newMonitorPresets } from "@/lib/new-monitor-url";
 
 /** Create in a modal (Plane's pattern); edit happens in the peek or on the full page. */
 export function NewMonitorDialog({

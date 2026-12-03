@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"io"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -26,11 +25,7 @@ type diskCounters struct {
 // diskstatsPath honours HOST_PROC like gopsutil did, so an agent reading a
 // host's /proc from inside a container keeps working.
 func diskstatsPath() string {
-	root := os.Getenv("HOST_PROC")
-	if root == "" {
-		root = "/proc"
-	}
-	return filepath.Join(root, "diskstats")
+	return hostProcPath("diskstats")
 }
 
 // parseDiskstats reads /proc/diskstats text into per-device counters.

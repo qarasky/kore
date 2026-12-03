@@ -1,6 +1,7 @@
 "use client";
 
 import { useSearchParams } from "next/navigation";
+import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { Search } from "lucide-react";
@@ -40,6 +41,7 @@ import { boardKey, escapeStep, moveCursor, type KeyTarget } from "@/lib/board-ke
 import { urlBoardChange } from "@/lib/board-sync";
 import { bulkFailureMessage } from "@/lib/bulk-report";
 import { muteMonitor, pauseMonitor, resumeMonitor, unmuteMonitor } from "@/lib/monitors-api";
+import { newMonitorPresets, setNewMonitorParams } from "@/lib/new-monitor-url";
 import { orderBasis } from "@/lib/order-basis";
 import type { RowMenuId } from "@/lib/row-menu";
 
@@ -47,16 +49,25 @@ import { BoardActionsContext, BoardViewContext, type BoardActions, type BoardVie
 import { BoardSkeleton, EmptyBoard, LoadFailed, NoMatches } from "./board-states";
 import { BoardTree } from "./board-tree";
 import { DisplayMenu } from "./display-menu";
-import { DeleteGroupDialog } from "./delete-group-dialog";
-import { DeleteMonitorsDialog } from "./delete-monitors-dialog";
 import { FilterMenu } from "./filter-menu";
-import { MoveDialog } from "./move-dialog";
-import { NewMonitorDialog, newMonitorPresets, setNewMonitorParams } from "./new-monitor-dialog";
-import { PeekPanel } from "./peek-panel";
-import { RenameDialog } from "./rename-dialog";
 import { SelectionBar } from "./selection-bar";
 import { StatusSummary } from "./status-summary";
 import { ViewsMenu } from "./views-menu";
+
+// Dialogs and the peek load on first use: the board's own bundle stays small,
+// and a tab that only watches the list never renders a form.
+const DeleteGroupDialog = dynamic(() => import("./delete-group-dialog").then((m) => m.DeleteGroupDialog), {
+    ssr: false,
+});
+const DeleteMonitorsDialog = dynamic(() => import("./delete-monitors-dialog").then((m) => m.DeleteMonitorsDialog), {
+    ssr: false,
+});
+const MoveDialog = dynamic(() => import("./move-dialog").then((m) => m.MoveDialog), { ssr: false });
+const NewMonitorDialog = dynamic(() => import("./new-monitor-dialog").then((m) => m.NewMonitorDialog), {
+    ssr: false,
+});
+const PeekPanel = dynamic(() => import("./peek-panel").then((m) => m.PeekPanel), { ssr: false });
+const RenameDialog = dynamic(() => import("./rename-dialog").then((m) => m.RenameDialog), { ssr: false });
 
 /** Where the old board kept collapsed groups; reused so a browser keeps its choice. */
 const COLLAPSED_KEY = "flatline.collapsedGroups";
@@ -106,6 +117,14 @@ export function MonitorsBoard({ initialQuery }: { initialQuery: BoardQuery & { h
         () => newMonitorPresets(new URLSearchParams(searchParams.toString())),
         [searchParams]
     );
+    // The create dialog's module loads on first open; after that it stays
+    // mounted so closing it keeps its exit animation.
+    const [createUsed, setCreateUsed] = useState(false);
+    useEffect(() => {
+        if (createPresets) {
+            setCreateUsed(true);
+        }
+    }, [createPresets]);
     const { monitors, rosterLoaded } = data;
 
     const [filter, setFilter] = useState<FilterState>(initialQuery.filter);
@@ -197,12 +216,19 @@ export function MonitorsBoard({ initialQuery }: { initialQuery: BoardQuery & { h
     // change does not move rows: sort keys stay as they were (orderBasis).
     const hold = shouldHoldReorder({ pointerOverList, selectionSize: selected.size, menuOpen: menusOpen > 0 });
     const basisRef = useRef<Map<number, MonitorSummary>>(new Map());
-    basisRef.current = orderBasis(basisRef.current, monitors, hold && basisRef.current.size > 0);
-    const basis = hold ? basisRef.current : undefined;
+    // Rebuilt only when the roster or the hold changes, not on every render.
+    const basis = useMemo(() => {
+        const next = orderBasis(basisRef.current, monitors, hold && basisRef.current.size > 0);
+        basisRef.current = next;
+        return hold ? next : undefined;
+    }, [monitors, hold]);
 
+    // Strips only feed the "last change" sort: every other order skips them,
+    // so a live strip does not rebuild the tree.
+    const stripsForBoard = sort === "changed" ? data.strips : undefined;
     const board = useMemo(
-        () => buildBoard(monitors, { sort, filter, attentionIds, basis, strips: data.strips }),
-        [monitors, sort, filter, attentionIds, basis, data.strips]
+        () => buildBoard(monitors, { sort, filter, attentionIds, basis, strips: stripsForBoard }),
+        [monitors, sort, filter, attentionIds, basis, stripsForBoard]
     );
     const totals = useMemo(() => boardTotals(monitors), [monitors]);
     const facets = useMemo(() => filterFacets(monitors), [monitors]);
@@ -435,19 +461,21 @@ export function MonitorsBoard({ initialQuery }: { initialQuery: BoardQuery & { h
     }, []);
     const clearFilters = useCallback(() => setFilter(EMPTY_FILTER), []);
 
-    const view: BoardView = {
-        density,
-        calm,
-        strips: data.strips,
-        selected,
-        collapsed,
-        forceOpen,
-        openId: peekId,
-        cursorId,
-        cueRows: data.cue.rows,
-        cueSeq: data.cue.seq,
-        now: data.now,
-    };
+    const view = useMemo<BoardView>(
+        () => ({
+            density,
+            calm,
+            strips: data.strips,
+            selected,
+            collapsed,
+            forceOpen,
+            openId: peekId,
+            cursorId,
+            cueRows: data.cue.rows,
+            cueSeq: data.cue.seq,
+        }),
+        [density, calm, data.strips, selected, collapsed, forceOpen, peekId, cursorId, data.cue.rows, data.cue.seq]
+    );
     const hasRows = board.roots.length > 0 || board.ungrouped.length > 0;
 
     return (
@@ -527,13 +555,15 @@ export function MonitorsBoard({ initialQuery }: { initialQuery: BoardQuery & { h
                     </BoardViewContext.Provider>
                 </BoardActionsContext.Provider>
             </div>
-            <PeekPanel
-                key={peekEdit.nonce}
-                id={peekId}
-                startEditing={peekEdit.editing}
-                onClose={closePeek}
-                onGone={peekGone}
-            />
+            {peekId !== null ? (
+                <PeekPanel
+                    key={peekEdit.nonce}
+                    id={peekId}
+                    startEditing={peekEdit.editing}
+                    onClose={closePeek}
+                    onGone={peekGone}
+                />
+            ) : null}
             <SelectionBar
                 count={selected.size}
                 busy={busy}
@@ -576,15 +606,17 @@ export function MonitorsBoard({ initialQuery }: { initialQuery: BoardQuery & { h
                     }}
                 />
             ) : null}
-            <NewMonitorDialog
-                presets={createPresets}
-                onClose={() => setNewMonitorParams(null)}
-                onSaved={(id) => {
-                    setNewMonitorParams(null);
-                    void data.reload();
-                    openMonitor(id);
-                }}
-            />
+            {createUsed ? (
+                <NewMonitorDialog
+                    presets={createPresets}
+                    onClose={() => setNewMonitorParams(null)}
+                    onSaved={(id) => {
+                        setNewMonitorParams(null);
+                        void data.reload();
+                        openMonitor(id);
+                    }}
+                />
+            ) : null}
         </div>
     );
 }

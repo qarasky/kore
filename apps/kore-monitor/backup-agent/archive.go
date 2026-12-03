@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"filippo.io/age"
@@ -24,6 +25,18 @@ import (
 // ageMagic opens every binary age v1 file. A plain bundle starts with a tar
 // header whose name is a generated identifier, so the two never collide.
 const ageMagic = "age-encryption.org/v1\n"
+
+// ioBufferBytes is the reusable copy buffer for archives, spool files and S3
+// bodies. 256 KiB keeps syscalls and spool-lock acquisitions proportional to
+// the data instead of the tar header rate.
+const ioBufferBytes = 256 * 1024
+
+// ioBufferPool recycles copy buffers for per-entry work (one restore spill or
+// one object digest at a time), where a single loop-owned buffer cannot be
+// shared across goroutines.
+var ioBufferPool = sync.Pool{
+	New: func() any { return make([]byte, ioBufferBytes) },
+}
 
 // bundleExtension names a bundle by its format: ".age" when encrypted,
 // ".tar" when plain.
@@ -100,7 +113,7 @@ func WriteBundle(ctx context.Context, cfg Config, spool *Spool, export Export) (
 		return Bundle{}, err
 	}
 
-	spooled, err := spool.Create(partialName)
+	spooled, err := spool.CreateDurable(partialName)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("create bundle: %w", err)
 	}
@@ -109,8 +122,12 @@ func WriteBundle(ctx context.Context, cfg Config, spool *Spool, export Export) (
 		_ = spool.Remove(partialName)
 	}
 
+	// tar writes many small headers and padding blocks. Buffering them keeps
+	// the spool lock and write(2) frequency proportional to the payload, not
+	// to the entry count.
+	buffered := bufio.NewWriterSize(spooled, ioBufferBytes)
 	// output hashes exactly the bytes that are stored and uploaded.
-	output := &hashCounter{writer: spooled, hash: sha256.New()}
+	output := &hashCounter{writer: buffered, hash: sha256.New()}
 	var payload io.WriteCloser = nopWriteCloser{output}
 	if cfg.Encrypted() {
 		encrypted, err := age.Encrypt(output, cfg.recipient)
@@ -122,13 +139,14 @@ func WriteBundle(ctx context.Context, cfg Config, spool *Spool, export Export) (
 	}
 	archive := tar.NewWriter(payload)
 
+	buffer := make([]byte, ioBufferBytes)
 	manifest.Entries = make([]Entry, 0, len(export.Files))
 	for _, file := range export.Files {
 		if err := ctx.Err(); err != nil {
 			cleanup()
 			return Bundle{}, err
 		}
-		entry, err := writeArchiveFile(archive, spool.Root(), file)
+		entry, err := writeArchiveFile(archive, spool.Root(), file, buffer)
 		if err != nil {
 			cleanup()
 			return Bundle{}, err
@@ -163,6 +181,10 @@ func WriteBundle(ctx context.Context, cfg Config, spool *Spool, export Export) (
 		cleanup()
 		return Bundle{}, fmt.Errorf("close bundle stream: %w", err)
 	}
+	if err := buffered.Flush(); err != nil {
+		cleanup()
+		return Bundle{}, fmt.Errorf("flush bundle: %w", err)
+	}
 	if err := spooled.Close(); err != nil {
 		cleanup()
 		return Bundle{}, fmt.Errorf("close bundle: %w", err)
@@ -189,7 +211,7 @@ func WriteBundle(ctx context.Context, cfg Config, spool *Spool, export Export) (
 	}, nil
 }
 
-func writeArchiveFile(archive *tar.Writer, spoolRoot string, file ExportFile) (Entry, error) {
+func writeArchiveFile(archive *tar.Writer, spoolRoot string, file ExportFile, buffer []byte) (Entry, error) {
 	source := filepath.Clean(file.SourcePath)
 	relative, err := filepath.Rel(spoolRoot, source)
 	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
@@ -222,7 +244,7 @@ func writeArchiveFile(archive *tar.Writer, spoolRoot string, file ExportFile) (E
 	}
 
 	hasher := sha256.New()
-	written, err := io.Copy(io.MultiWriter(archive, hasher), handle)
+	written, err := io.CopyBuffer(io.MultiWriter(archive, hasher), handle, buffer)
 	if err != nil {
 		return Entry{}, fmt.Errorf("write %q: %w", file.Path, err)
 	}
@@ -286,6 +308,7 @@ func VerifyBundle(ctx context.Context, bundlePath, identityFile string) (Verifie
 	archive := tar.NewReader(decrypted)
 	seen := make(map[string]Entry)
 	var manifest *Manifest
+	buffer := make([]byte, ioBufferBytes)
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -339,7 +362,7 @@ func VerifyBundle(ctx context.Context, bundlePath, identityFile string) (Verifie
 		}
 
 		hasher := sha256.New()
-		written, err := io.Copy(hasher, archive)
+		written, err := io.CopyBuffer(hasher, archive, buffer)
 		if err != nil {
 			return VerifiedBundle{}, fmt.Errorf("read %q: %w", header.Name, err)
 		}
@@ -389,7 +412,7 @@ func openPayload(bundlePath, identityFile string) (io.Reader, io.Closer, error) 
 	if err != nil {
 		return nil, nil, fmt.Errorf("open bundle: %w", err)
 	}
-	reader := bufio.NewReader(bundle)
+	reader := bufio.NewReaderSize(bundle, ioBufferBytes)
 	head, err := reader.Peek(len(ageMagic))
 	if err != nil && !errors.Is(err, io.EOF) {
 		_ = bundle.Close()

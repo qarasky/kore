@@ -46,6 +46,7 @@ pub(crate) fn svg_response(svg: String) -> Response {
             (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
             (header::CONTENT_SECURITY_POLICY, BADGE_CSP),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "public, max-age=10"),
         ],
         svg,
     )

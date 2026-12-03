@@ -35,10 +35,19 @@ async function loadOnce(slug: string, previous: StatusPageSnapshot | null, signa
     }
 }
 
-function deadline(ms: number): { signal: AbortSignal; done: () => void } {
+function deadline(ms: number): { signal: AbortSignal; done: () => void; abort: (reason?: unknown) => void } {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), ms);
-    return { signal: controller.signal, done: () => clearTimeout(timer) };
+    const timer = setTimeout(() => controller.abort(new Error("Status request timed out")), ms);
+    return {
+        signal: controller.signal,
+        done: () => clearTimeout(timer),
+        abort: (reason?: unknown) => {
+            clearTimeout(timer);
+            if (!controller.signal.aborted) {
+                controller.abort(reason);
+            }
+        },
+    };
 }
 
 function formatClock(epoch: number): string {
@@ -84,7 +93,7 @@ export function StatusPageApp({
         let alive = true;
         let attempt = initial.kind === "error" ? 1 : 0;
         let timer: number | undefined;
-        let pending: { signal: AbortSignal; done: () => void } | null = null;
+        let pending: { signal: AbortSignal; done: () => void; abort: (reason?: unknown) => void } | null = null;
 
         const schedule = (ms: number) => {
             timer = window.setTimeout(() => {
@@ -102,6 +111,7 @@ export function StatusPageApp({
             if (!alive) {
                 return;
             }
+            pending = null;
             if (outcome.kind === "ok") {
                 lastGood.current = outcome.snapshot;
                 document.title = outcome.snapshot.data.config.title || "Status";
@@ -122,11 +132,25 @@ export function StatusPageApp({
         }
         return () => {
             alive = false;
-            pending?.done();
+            // Cleaning up must cancel the request, not just its deadline: a
+            // range change or navigation used to leave the fetch running.
+            pending?.abort(new Error("Status page left"));
             window.clearTimeout(timer);
         };
         // `initial` seeds only the first render.
     }, [slug, kick]);
+
+    // Coming back to the tab catches up at once instead of waiting out the
+    // rest of the refresh interval.
+    useEffect(() => {
+        const onVisible = () => {
+            if (!document.hidden) {
+                setKick((current) => current + 1);
+            }
+        };
+        document.addEventListener("visibilitychange", onVisible);
+        return () => document.removeEventListener("visibilitychange", onVisible);
+    }, []);
 
     if (state.phase === "loading") {
         return <StatusNotice>Loading status…</StatusNotice>;

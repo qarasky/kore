@@ -143,6 +143,7 @@ type UploadClient struct {
 	http           *http.Client
 	retry          RetryPolicy
 	bytesPerSecond int64
+	pacer          *uploadPacer
 	// completeTimeout bounds one /complete request (zero: the default).
 	completeTimeout time.Duration
 }
@@ -203,40 +204,37 @@ func uploadBundleWith(ctx context.Context, client *UploadClient, bundle Bundle) 
 	}
 	defer file.Close()
 
-	buffer := make([]byte, uploadChunkBytes)
+	// Two buffers let one goroutine read and hash chunk N+1 while chunk N is
+	// being sent. The channel is unbuffered, so a third read never starts and
+	// the backend still sees strictly sequential chunks.
+	var buffers [2][]byte
 	restarted := false
-	for offset < bundle.Size {
-		length := int64(len(buffer))
-		if remaining := bundle.Size - offset; remaining < length {
-			length = remaining
+	if offset < bundle.Size {
+		buffers = [2][]byte{
+			make([]byte, uploadChunkBytes),
+			make([]byte, uploadChunkBytes),
 		}
-		chunk := buffer[:length]
-		if _, err := file.ReadAt(chunk, offset); err != nil {
-			return RunSummary{}, fmt.Errorf("read bundle: %w", err)
-		}
-		digest := sha256.Sum256(chunk)
-		index := offset / uploadChunkBytes
-
-		if err := client.throttle(ctx, length); err != nil {
-			return RunSummary{}, err
-		}
-		nextRun, next, err := client.putChunk(ctx, run.ID, index, offset, hex.EncodeToString(digest[:]), chunk)
-		if err != nil {
-			if errors.Is(err, errRunGone) && !restarted {
-				restarted = true
-				run, offset, err = client.startOrReleaseStale(ctx, bundle)
-				if err != nil {
-					return RunSummary{}, err
-				}
-				continue
+	}
+	for {
+		err := streamChunks(ctx, client, file, bundle, &run, &offset, buffers)
+		if errors.Is(err, errRunGone) && !restarted {
+			restarted = true
+			run, offset, err = client.startOrReleaseStale(ctx, bundle)
+			if err != nil {
+				return RunSummary{}, err
 			}
+			if offset < 0 || offset > bundle.Size {
+				return RunSummary{}, errors.New("server returned an invalid committed offset")
+			}
+			if run.Status == "completed" {
+				return run, nil
+			}
+			continue
+		}
+		if err != nil {
 			return RunSummary{}, err
 		}
-		if next != offset+length {
-			return RunSummary{}, fmt.Errorf("server advanced to unexpected offset %d", next)
-		}
-		run = nextRun
-		offset = next
+		break
 	}
 
 	completed, err := client.complete(ctx, run.ID)
@@ -249,17 +247,145 @@ func uploadBundleWith(ctx context.Context, client *UploadClient, bundle Bundle) 
 	return completed, nil
 }
 
+// streamChunks sends the bundle from *offset to the end. It returns errRunGone
+// when the server no longer accepts chunks, so the caller can reopen the run
+// once and restart the stream from the new offset.
+func streamChunks(ctx context.Context, client *UploadClient, file *os.File, bundle Bundle, run *RunSummary, offset *int64, buffers [2][]byte) error {
+	stream := startChunkStream(ctx, file, bundle.Size, *offset, buffers)
+	defer stream.stop()
+
+	for chunk := range stream.chunks {
+		if chunk.err != nil {
+			return chunk.err
+		}
+		if err := client.throttle(ctx, chunk.size); err != nil {
+			return err
+		}
+		nextRun, next, err := client.putChunk(ctx, run.ID, chunk.index, chunk.offset, chunk.digest, chunk.buffer)
+		if err != nil {
+			return err
+		}
+		if next != chunk.offset+chunk.size {
+			return fmt.Errorf("server advanced to unexpected offset %d", next)
+		}
+		*run = nextRun
+		*offset = next
+	}
+	return nil
+}
+
+// uploadChunk is one prefetched bundle range, ready to send.
+type uploadChunk struct {
+	offset int64
+	index  int64
+	size   int64
+	digest string
+	buffer []byte
+	err    error
+}
+
+// chunkStream reads and hashes one chunk ahead of the sender. stop cancels
+// the reader and waits for it, so its buffers can never be reused while the
+// previous producer still owns one.
+type chunkStream struct {
+	chunks <-chan uploadChunk
+	cancel context.CancelFunc
+}
+
+func startChunkStream(ctx context.Context, file *os.File, size, offset int64, buffers [2][]byte) *chunkStream {
+	streamCtx, cancel := context.WithCancel(ctx)
+	chunks := make(chan uploadChunk)
+	go func() {
+		defer close(chunks)
+		next := 0
+		for offset < size {
+			length := int64(len(buffers[next]))
+			if remaining := size - offset; remaining < length {
+				length = remaining
+			}
+			buffer := buffers[next][:length]
+			if _, err := file.ReadAt(buffer, offset); err != nil {
+				select {
+				case chunks <- uploadChunk{err: fmt.Errorf("read bundle: %w", err)}:
+				case <-streamCtx.Done():
+				}
+				return
+			}
+			digest := sha256.Sum256(buffer)
+			chunk := uploadChunk{
+				offset: offset,
+				index:  offset / uploadChunkBytes,
+				size:   length,
+				digest: hex.EncodeToString(digest[:]),
+				buffer: buffer,
+			}
+			select {
+			case chunks <- chunk:
+			case <-streamCtx.Done():
+				return
+			}
+			offset += length
+			next = (next + 1) % len(buffers)
+		}
+	}()
+	return &chunkStream{chunks: chunks, cancel: cancel}
+}
+
+func (s *chunkStream) stop() {
+	s.cancel()
+	for range s.chunks {
+	}
+}
+
+// uploadPacer spaces chunk starts at bytesPerSecond. Time spent reading,
+// hashing and sending a chunk counts towards the next chunk's budget, so a
+// slow link is never slowed down twice; only the remaining time to the next
+// scheduled start is slept.
+type uploadPacer struct {
+	bytesPerSecond int64
+	nextAllowed    time.Time
+	now            func() time.Time
+	sleep          func(context.Context, time.Duration) error
+}
+
+func newUploadPacer(bytesPerSecond int64) *uploadPacer {
+	return &uploadPacer{
+		bytesPerSecond: bytesPerSecond,
+		now:            time.Now,
+		sleep:          sleepContext,
+	}
+}
+
+func (p *uploadPacer) wait(ctx context.Context, bytes int64) error {
+	if p == nil || p.bytesPerSecond <= 0 || bytes <= 0 {
+		return nil
+	}
+	budget := time.Duration(float64(bytes) / float64(p.bytesPerSecond) * float64(time.Second))
+	if budget <= 0 {
+		return nil
+	}
+	now := p.now()
+	start := p.nextAllowed
+	if start.IsZero() || start.Before(now) {
+		start = now
+	}
+	if remaining := start.Sub(now); remaining > 0 {
+		if err := p.sleep(ctx, remaining); err != nil {
+			return err
+		}
+	}
+	p.nextAllowed = start.Add(budget)
+	return nil
+}
+
 func (c *UploadClient) throttle(ctx context.Context, bytes int64) error {
 	if c.bytesPerSecond <= 0 {
 		return nil
 	}
-	wait := time.Duration(float64(bytes) / float64(c.bytesPerSecond) * float64(time.Second))
-	if wait <= 0 {
-		return nil
+	if c.pacer == nil {
+		c.pacer = newUploadPacer(c.bytesPerSecond)
 	}
-	// The uploader reads one bounded chunk at a time; rate limiting sleeps
-	// rather than allocating another bundle-sized buffer.
-	return sleepContext(ctx, wait)
+	return c.pacer.wait(ctx, bytes)
 }
 
 // startOrReleaseStale starts (or resumes) the bundle's run. When the

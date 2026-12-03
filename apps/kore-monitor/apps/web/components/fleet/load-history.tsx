@@ -24,6 +24,53 @@ const CHARTS: { key: HistoryMetric; label: string; color: string }[] = [
     { key: "vram", label: "VRAM · first device", color: "var(--color-chart-4)" },
 ];
 
+/** Formatters built once: a chart hover used to build one per pointer move. */
+const AXIS_FORMAT = new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+});
+const FULL_FORMAT = new Intl.DateTimeFormat(undefined);
+
+/** Index of the sample nearest `time` that has a value for `metric`, or -1. */
+function closestWithValue(times: number[], values: (number | null)[], time: number): number {
+    if (times.length === 0) {
+        return -1;
+    }
+    // First index whose timestamp is at or after `time`.
+    let lo = 0;
+    let hi = times.length - 1;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (times[mid] < time) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    // Walk outwards from there, nearest timestamp first, until a value turns up.
+    let left = lo;
+    let right = lo;
+    for (let guard = 0; guard <= times.length; guard++) {
+        const dl = left >= 0 ? Math.abs(times[left] - time) : Infinity;
+        const dr = right < times.length ? Math.abs(times[right] - time) : Infinity;
+        if (!Number.isFinite(dl) && !Number.isFinite(dr)) {
+            return -1;
+        }
+        const index = dl <= dr ? left : right;
+        if (values[index] !== null) {
+            return index;
+        }
+        if (index === left) {
+            left--;
+        } else {
+            right++;
+        }
+    }
+    return -1;
+}
+
 function HistoryChart({
     data,
     metric,
@@ -41,6 +88,16 @@ function HistoryChart({
         () => historyPath(data.series, metric, data.from, data.to, data.bucketSeconds),
         [data, metric]
     );
+    // Parsing every timestamp once per data change, not on every pointer move.
+    const geometry = useMemo(() => {
+        const from = Date.parse(data.from);
+        const to = Date.parse(data.to);
+        const times = data.series.map((sample) => Date.parse(sample.time));
+        const values = data.series.map((sample) => sample[metric]);
+        const only = values.findIndex((value) => value !== null);
+        const count = values.reduce<number>((sum, value) => sum + (value === null ? 0 : 1), 0);
+        return { from, to, times, values, only: count === 1 ? only : -1 };
+    }, [data, metric]);
     const point = hover === null ? null : data.series[hover];
     return (
         <section className="history-chart" style={{ "--history-line": color } as React.CSSProperties}>
@@ -86,17 +143,9 @@ function HistoryChart({
                                 0,
                                 Math.min(1, (((event.clientX - rect.left) / rect.width) * 600 - 28) / 544)
                             );
-                            const time =
-                                Date.parse(data.from) + fraction * (Date.parse(data.to) - Date.parse(data.from));
-                            let best = -1,
-                                distance = Infinity;
-                            data.series.forEach((sample, i) => {
-                                const d = Math.abs(Date.parse(sample.time) - time);
-                                if (sample[metric] !== null && d < distance) {
-                                    best = i;
-                                    distance = d;
-                                }
-                            });
+                            const { from, to, times, values } = geometry;
+                            const time = from + fraction * (to - from);
+                            const best = closestWithValue(times, values, time);
                             setHover(best < 0 ? null : best);
                         }}
                     >
@@ -115,13 +164,11 @@ function HistoryChart({
                             </g>
                         ))}
                         <path d={path} fill="none" stroke={color} strokeWidth="2" vectorEffect="non-scaling-stroke" />
-                        {data.series.filter((p) => p[metric] !== null).length === 1 ? (
+                        {geometry.only >= 0 ? (
                             <circle
                                 cx={
                                     28 +
-                                    ((Date.parse(data.series.find((p) => p[metric] !== null)!.time) -
-                                        Date.parse(data.from)) /
-                                        (Date.parse(data.to) - Date.parse(data.from))) *
+                                    ((geometry.times[geometry.only] - geometry.from) / (geometry.to - geometry.from)) *
                                         544
                                 }
                                 cy={142 - stats.mean * 1.26}
@@ -129,13 +176,10 @@ function HistoryChart({
                                 fill={color}
                             />
                         ) : null}
-                        {point && point[metric] !== null ? (
+                        {point && point[metric] !== null && hover !== null ? (
                             <circle
                                 cx={
-                                    28 +
-                                    ((Date.parse(point.time) - Date.parse(data.from)) /
-                                        (Date.parse(data.to) - Date.parse(data.from))) *
-                                        544
+                                    28 + ((geometry.times[hover] - geometry.from) / (geometry.to - geometry.from)) * 544
                                 }
                                 cy={142 - point[metric] * 1.26}
                                 r="4"
@@ -144,26 +188,12 @@ function HistoryChart({
                         ) : null}
                     </svg>
                     <div className="history-axis">
-                        <span>
-                            {new Date(data.from).toLocaleString([], {
-                                month: "short",
-                                day: "numeric",
-                                hour: "2-digit",
-                                minute: "2-digit",
-                            })}
-                        </span>
-                        <span>
-                            {new Date(data.to).toLocaleString([], {
-                                month: "short",
-                                day: "numeric",
-                                hour: "2-digit",
-                                minute: "2-digit",
-                            })}
-                        </span>
+                        <span>{AXIS_FORMAT.format(geometry.from)}</span>
+                        <span>{AXIS_FORMAT.format(geometry.to)}</span>
                     </div>
                     <p className="history-hover tnum">
-                        {point
-                            ? `${new Date(point.time).toLocaleString()} · ${percentage(point[metric] ?? undefined)} bucket average`
+                        {point && hover !== null
+                            ? `${FULL_FORMAT.format(geometry.times[hover])} · ${percentage(point[metric] ?? undefined)} bucket average`
                             : "Hover to inspect a reading"}
                     </p>
                 </>

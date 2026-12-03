@@ -43,14 +43,25 @@
 	}
 
 	# The backend's own paths. backend/tests/caddy_routes.rs fails when
-	# a route in the backend is not matched here. No body size limit, no
-	# buffering, responses flushed as written: the live stream (SSE) and
-	# backup chunk uploads and downloads pass straight through, uncompressed.
+	# a route in the backend is not matched here.
 	@backend path /api/* /agent/* /healthz /add-push-server.md /llms.txt /robots.txt
-	handle @backend {
+
+	# Paths that stream or transfer bytes and must not be buffered or
+	# compressed: the SSE stream, backup chunk uploads and bundle downloads,
+	# backup-agent releases, and agent binary downloads. They get their own
+	# handler first (mutually exclusive `handle` blocks are evaluated in
+	# order), with response flushing and no compression.
+	@backend_raw path /api/v1/events /api/backup/v1/runs/*/chunks/* /api/backup/v1/release/* /api/v1/backup-runs/*/download /api/v1/backup-downloads/* /agent/*
+	handle @backend_raw {
 		reverse_proxy backend:3001 {
 			flush_interval -1
 		}
+	}
+
+	# Every other backend response is ordinary HTTP: compress it.
+	handle @backend {
+		encode zstd gzip
+		reverse_proxy backend:3001
 	}
 
 	# Everything else: the web app (Next.js, server-rendered).

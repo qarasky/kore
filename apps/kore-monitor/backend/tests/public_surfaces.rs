@@ -259,3 +259,80 @@ async fn unknown_paths_are_json_404s() {
         assert_eq!(json["error"], "not_found", "{method} {path}: {json}");
     }
 }
+
+fn cache_control(response: &axum::http::Response<Body>) -> String {
+    response
+        .headers()
+        .get("cache-control")
+        .expect("a cache-control header")
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn public_reads_are_cacheable_and_badges_short_lived() {
+    let h = harness().await;
+    let (_, monitor_id) = seed_page(&h, "acme", 1).await;
+
+    for uri in [
+        "/api/status-page/acme",
+        "/api/status-page/heartbeat/acme",
+        "/api/status-page/acme/incident-history",
+        "/api/status-page/acme/manifest.json",
+        "/api/status-page/acme/badge",
+        &format!("/api/badge/{monitor_id}/status"),
+    ] {
+        let response = h
+            .app
+            .clone()
+            .oneshot(request("GET", uri, None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        assert_eq!(cache_control(&response), "public, max-age=10", "{uri}");
+    }
+
+    let response = h
+        .app
+        .clone()
+        .oneshot(request("GET", "/api/v1/openapi.json", None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(cache_control(&response), "public, max-age=3600");
+}
+
+#[tokio::test]
+async fn a_password_page_is_never_shared_cached() {
+    use flatline_backend::status_pages::{AUTH_COOKIE, sign_unlock};
+
+    let h = harness().await;
+    let (page_id, _) = seed_page(&h, "locked", 1).await;
+    sqlx::query("UPDATE status_pages SET password = 'not-checked-here' WHERE id = ?")
+        .bind(page_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+    // Locked without the cookie.
+    let (status, _) = raw(&h, "/api/status-page/locked", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let expires = chrono::Utc::now().timestamp() + 600;
+    let value = sign_unlock(&h.state.status_page_secret, "locked", expires);
+    let response = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/status-page/locked")
+                .header("cookie", format!("{AUTH_COOKIE}={value}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(cache_control(&response), "private, no-store");
+}

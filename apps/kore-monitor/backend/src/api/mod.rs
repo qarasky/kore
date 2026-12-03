@@ -210,10 +210,11 @@ pub fn router(state: AppState) -> Router {
 
     // The agent's metrics payloads are capped like the Node backend's JSON
     // parser: 256kb, high enough for a big sample, low enough to reject
-    // nonsense before it reaches the handler.
+    // nonsense before it reaches the handler. A gzip body is capped after
+    // decompression at the same size (`push::gunzip`).
     let agent = Router::new()
         .route("/api/push/{pushToken}", get(push::push).post(push::push))
-        .layer(DefaultBodyLimit::max(256 * 1024));
+        .layer(DefaultBodyLimit::max(push::MAX_BODY_BYTES));
 
     // Backup agents authenticate with their own credential, never an operator
     // token or a monitor push token; each handler is scoped to the agent

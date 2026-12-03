@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Extension;
@@ -15,14 +16,28 @@ use axum::http::header;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
+use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::AppState;
 use crate::api::ApiError;
 use crate::auth;
+use crate::events::LiveEvent;
 
 const KEEPALIVE_SECS: u64 = 15;
 const LIFETIME_SECS: u64 = 15 * 60;
+
+/// The next metrics event, or never when this stream did not ask for
+/// metrics. Keeping the branch pending (instead of polling an unwatched
+/// channel) means a `metrics=0` stream never holds a metrics ring slot.
+async fn recv_metrics(
+    receiver: &mut Option<broadcast::Receiver<Arc<LiveEvent>>>,
+) -> Result<Arc<LiveEvent>, RecvError> {
+    match receiver {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
 
 /// GET /api/v1/events
 pub async fn events(
@@ -39,9 +54,13 @@ pub async fn events(
         .events
         .try_open(&key)
         .ok_or_else(ApiError::stream_limit)?;
+    // `metrics=0` opts a stream out of the high-volume samples (the
+    // dashboard's roster-only watchers do); the default keeps the Node
+    // contract. Only an opted-in stream subscribes to the metrics ring.
     let metrics_enabled = params.get("metrics").map(String::as_str) != Some("0");
 
-    let mut receiver = state.events.subscribe();
+    let mut control = state.events.subscribe();
+    let mut metrics = metrics_enabled.then(|| state.events.subscribe_metrics());
     let pool = state.pool.clone();
     let sso = state.sso.clone();
     // A5: streams end at once on shutdown instead of holding the graceful
@@ -74,16 +93,21 @@ pub async fn events(
                     }
                     yield Ok(Event::default().comment("keepalive"));
                 }
-                received = receiver.recv() => match received {
+                received = control.recv() => match received {
                     Ok(event) => {
                         // Pre-serialized at publish time: no per-stream JSON work.
-                        if !metrics_enabled && event.kind() == "metrics" {
-                            continue;
-                        }
                         yield Ok(Event::default().data(event.data()));
                     }
                     // A lagging receiver means a slow client: drop it rather
                     // than queue stale telemetry.
+                    Err(RecvError::Lagged(_)) => break,
+                    Err(RecvError::Closed) => break,
+                },
+                received = recv_metrics(&mut metrics) => match received {
+                    Ok(event) => {
+                        yield Ok(Event::default().data(event.data()));
+                    }
+                    // Same slow-client rule for the high-volume ring.
                     Err(RecvError::Lagged(_)) => break,
                     Err(RecvError::Closed) => break,
                 },

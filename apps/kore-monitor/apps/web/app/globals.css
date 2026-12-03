@@ -277,7 +277,9 @@
     flex-shrink: 0;
 }
 
-/* Core squares outside the Superboard (Servers pages). */
+/* Core squares outside the Superboard (Servers pages). The fill scales from
+   the bottom instead of changing height: a 1 Hz sample would otherwise force
+   a layout pass for every core on the page. */
 .core-square {
     position: relative;
     width: 1.75rem;
@@ -285,10 +287,12 @@
 }
 .core-square-fill {
     position: absolute;
-    inset: auto 0 0 0;
-    height: calc(var(--load, 0) * 1%);
+    inset: 0;
     background: currentColor;
     opacity: 0.35;
+    transform: scaleY(calc(var(--load, 0) * 0.01));
+    transform-origin: bottom;
+    transition: transform 300ms var(--ease-standard);
 }
 .core-square-value {
     position: relative;
@@ -603,6 +607,10 @@
     .fleet-card .fleet-reboot {
         animation: none;
     }
+    .core-square-fill,
+    .kiosk-meter-track i {
+        transition: none;
+    }
 }
 .fleet-gpu {
     display: grid;
@@ -904,9 +912,12 @@
 }
 .kiosk-meter-track i {
     display: block;
+    width: 100%;
     height: 100%;
     border-radius: 999px;
     background: color-mix(in srgb, var(--color-text) 55%, transparent);
+    transform-origin: left;
+    transition: transform 300ms var(--ease-standard);
 }
 .kiosk-meter-track i[data-hot] {
     background: var(--color-status-warn);

@@ -15,13 +15,15 @@
 //! not retry in lockstep against a database that is already struggling.
 
 use std::collections::HashMap;
+use std::io::Read;
 
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
+use flate2::read::GzDecoder;
 use serde_json::{Value, json};
 
 use crate::AppState;
@@ -31,6 +33,10 @@ use crate::monitors::Monitor;
 
 /// Node's ping ceiling: 100 billion ms (~3.17 years).
 const MAX_PING_MS: f64 = 100_000_000_000.0;
+/// Transport cap for an agent push, matching the router's
+/// `DefaultBodyLimit`. A gzip body is capped at the same size *after*
+/// decompression, so a small compressed payload cannot expand without bound.
+pub const MAX_BODY_BYTES: usize = 256 * 1024;
 /// `Retry-After` range for storage failures, in seconds (jittered).
 pub const RETRY_AFTER_SECS: std::ops::RangeInclusive<u64> = 5..=30;
 
@@ -40,6 +46,7 @@ pub async fn push(
     Path(push_token): Path<String>,
     Query(params): Query<HashMap<String, String>>,
     method: Method,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     // Explicit token-family errors: an operator or backup credential in the
@@ -84,6 +91,15 @@ pub async fn push(
         }
     };
 
+    let body = match decoded_body(&headers, body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    // The decompressed length, not the compressed one: a within-cap body
+    // proves the `metrics` subtree is within `METRICS_MAX_BYTES` without
+    // re-serializing it on the 1 Hz path.
+    let body_len = body.len();
+
     let msg = params
         .get("msg")
         .filter(|msg| !msg.is_empty())
@@ -112,7 +128,7 @@ pub async fn push(
     // `{"ok":true}` and its metrics silently lost. It still counts as a
     // heartbeat (the host is alive), but the answer is 400 so the sender
     // learns its payload is broken.
-    let (payload, body_error): (Option<Value>, Option<String>) =
+    let (mut payload, body_error): (Option<Value>, Option<String>) =
         if body.iter().all(u8::is_ascii_whitespace) {
             (None, None)
         } else {
@@ -122,12 +138,14 @@ pub async fn push(
             }
         };
     // `metrics` may be any non-null JSON value; validation owns the shape
-    // error so a broken payload answers 400 with the Node message.
+    // error so a broken payload answers 400 with the Node message. Moving it
+    // out of the body (`take`) replaces a deep clone of the 15-64 KB subtree
+    // with a pointer swap on the hottest path.
     let metrics_value = payload
-        .as_ref()
-        .and_then(|value| value.get("metrics"))
+        .as_mut()
+        .and_then(|value| value.get_mut("metrics"))
         .filter(|metrics| !metrics.is_null())
-        .cloned();
+        .map(Value::take);
     let telemetry = method == Method::POST
         && params.get("telemetry").map(String::as_str) == Some("1")
         && metrics_value.is_some();
@@ -154,11 +172,21 @@ pub async fn push(
                 .unwrap_or_else(|| metrics::sql_time_millis(now_ms));
             return match state
                 .metrics
-                .store(monitor.id, &sample_time, &metrics_value, true)
+                .store_with_len(
+                    monitor.id,
+                    &sample_time,
+                    metrics_value,
+                    true,
+                    Some(body_len),
+                )
                 .await
             {
                 Ok(()) => {
-                    note_sample(&state, &monitor, &metrics_value).await;
+                    // The cache now owns the sample; borrow it instead of
+                    // keeping a second 15-64 KB copy for the mute check.
+                    if let Some((_, sample)) = state.metrics.sample(monitor.id) {
+                        note_sample(&state, &monitor, &sample).await;
+                    }
                     state.metrics.evaluate_alerts_async(&monitor);
                     Json(json!({ "ok": true })).into_response()
                 }
@@ -176,18 +204,26 @@ pub async fn push(
             if let Some(error) = &body_error {
                 return bad_request(&format!("Heartbeat recorded, metrics dropped: {error}"));
             }
-            let Some(metrics_value) = &metrics_value else {
+            let Some(metrics_value) = metrics_value else {
                 return Json(json!({ "ok": true })).into_response();
             };
             let sample_time = metrics::resolve_sample_time(metrics_value.get("sampledAt"), now_ms)
                 .unwrap_or_else(|| beat.beat.time.clone());
             match state
                 .metrics
-                .store(monitor.id, &sample_time, metrics_value, telemetry)
+                .store_with_len(
+                    monitor.id,
+                    &sample_time,
+                    metrics_value,
+                    telemetry,
+                    Some(body_len),
+                )
                 .await
             {
                 Ok(()) => {
-                    note_sample(&state, &monitor, metrics_value).await;
+                    if let Some((_, sample)) = state.metrics.sample(monitor.id) {
+                        note_sample(&state, &monitor, &sample).await;
+                    }
                     state.metrics.evaluate_alerts_async(&monitor);
                     Json(json!({ "ok": true })).into_response()
                 }
@@ -279,4 +315,115 @@ fn bad_request(message: &str) -> Response {
         Json(json!({ "ok": false, "msg": message })),
     )
         .into_response()
+}
+
+/// Decode a request body by its `Content-Encoding`.
+///
+/// The agent may gzip its JSON; the byte-for-byte contract (and every
+/// existing sender) stays identity. Anything else is rejected rather than
+/// parsed as if it were plain JSON.
+#[allow(clippy::result_large_err)]
+fn decoded_body(headers: &HeaderMap, body: Bytes) -> Result<Bytes, Response> {
+    let Some(encoding) = headers.get(header::CONTENT_ENCODING) else {
+        return Ok(body);
+    };
+    let encoding = encoding.to_str().unwrap_or("").trim().to_ascii_lowercase();
+    match encoding.as_str() {
+        "" | "identity" => Ok(body),
+        "gzip" | "x-gzip" => gunzip(&body),
+        other => Err(bad_request(&format!(
+            "unsupported Content-Encoding \"{other}\"; send identity or gzip"
+        ))),
+    }
+}
+
+/// Decompress a gzip body under the transport cap.
+///
+/// `take(cap + 1)` bounds the output itself, so a gzip bomb stops after
+/// reading one byte past the limit instead of expanding in memory; the
+/// extra byte is what distinguishes "exactly at the cap" from "over it".
+#[allow(clippy::result_large_err)]
+fn gunzip(body: &[u8]) -> Result<Bytes, Response> {
+    if body.is_empty() {
+        return Ok(Bytes::new());
+    }
+    let mut decoded = Vec::new();
+    let mut decoder = GzDecoder::new(body).take(MAX_BODY_BYTES as u64 + 1);
+    match decoder.read_to_end(&mut decoded) {
+        Ok(_) if decoded.len() > MAX_BODY_BYTES => Err(payload_too_large(&format!(
+            "Decompressed body exceeds {MAX_BODY_BYTES} bytes."
+        ))),
+        Ok(_) => Ok(Bytes::from(decoded)),
+        Err(error) => Err(bad_request(&format!("body is not valid gzip: {error}"))),
+    }
+}
+
+/// A gzip bomb answers 413 like any other oversize payload.
+fn payload_too_large(message: &str) -> Response {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(json!({ "ok": false, "msg": message })),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    fn gzip(data: &[u8]) -> Bytes {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(data).unwrap();
+        Bytes::from(encoder.finish().unwrap())
+    }
+
+    fn encoded(encoding: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_ENCODING, encoding.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn decoded_body_handles_plain_gzip_cap_and_errors() {
+        let payload = br#"{"metrics":{"cpu":{"percent":42}}}"#;
+        assert_eq!(
+            &decoded_body(&encoded("gzip"), gzip(payload)).unwrap()[..],
+            payload
+        );
+
+        let plain = Bytes::from_static(payload);
+        assert_eq!(
+            decoded_body(&HeaderMap::new(), plain.clone()).unwrap(),
+            plain
+        );
+        assert_eq!(
+            decoded_body(&encoded("identity"), plain.clone()).unwrap(),
+            plain
+        );
+
+        let at_cap = decoded_body(&encoded("gzip"), gzip(&vec![b'x'; MAX_BODY_BYTES])).unwrap();
+        assert_eq!(at_cap.len(), MAX_BODY_BYTES);
+
+        let bomb = gzip(&vec![b' '; MAX_BODY_BYTES + 1]);
+        assert!(bomb.len() < 2048);
+        assert_eq!(
+            decoded_body(&encoded("gzip"), bomb).unwrap_err().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            decoded_body(&encoded("gzip"), Bytes::from_static(b"not gzip"))
+                .unwrap_err()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            decoded_body(&encoded("br"), Bytes::from_static(b"x"))
+                .unwrap_err()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
 }

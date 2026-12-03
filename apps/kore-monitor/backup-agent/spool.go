@@ -21,8 +21,11 @@ type Spool struct {
 	root string
 	max  int64
 
-	mu   sync.Mutex
-	used int64
+	mu sync.Mutex
+	// syncFile is the durability hook used by CreateDurable files. Tests
+	// replace it to observe which files are fsynced.
+	syncFile func(*os.File) error
+	used     int64
 }
 
 // NewSpool opens an existing-or-new spool directory and counts its current
@@ -35,7 +38,11 @@ func NewSpool(root string, maxBytes int64) (*Spool, error) {
 		return nil, fmt.Errorf("create spool: %w", err)
 	}
 
-	spool := &Spool{root: root, max: maxBytes}
+	spool := &Spool{
+		root:     root,
+		max:      maxBytes,
+		syncFile: (*os.File).Sync,
+	}
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -71,9 +78,23 @@ func (s *Spool) Used() int64 {
 	return s.used
 }
 
-// Create starts a new owner-only file. Existing names are refused so a
-// caller can never truncate an unrelated retained file.
+// Create starts a new owner-only file for an ephemeral intermediate export.
+// Existing names are refused so a caller can never truncate an unrelated
+// retained file. Intermediate files are read straight back into the bundle
+// and removed, so Close does not fsync them: only durable output pays for a
+// disk barrier.
 func (s *Spool) Create(name string) (io.WriteCloser, error) {
+	return s.create(name, false)
+}
+
+// CreateDurable starts a file that is fsynced before Close reports success.
+// It is used for the finished bundle, whose bytes must survive a crash
+// between creation and upload; Rename syncs the directory entry afterwards.
+func (s *Spool) CreateDurable(name string) (io.WriteCloser, error) {
+	return s.create(name, true)
+}
+
+func (s *Spool) create(name string, syncOnClose bool) (io.WriteCloser, error) {
 	if err := validateSpoolName(name); err != nil {
 		return nil, err
 	}
@@ -93,7 +114,7 @@ func (s *Spool) Create(name string) (io.WriteCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &spoolWriter{spool: s, file: file, path: path}, nil
+	return &spoolWriter{spool: s, file: file, path: path, syncOnClose: syncOnClose}, nil
 }
 
 // Remove deletes a file and releases its bytes. Missing files are ignored.
@@ -190,9 +211,10 @@ type spoolWriter struct {
 	file  *os.File
 	path  string
 
-	written int64
-	closed  bool
-	failed  bool
+	syncOnClose bool
+	written     int64
+	closed      bool
+	failed      bool
 }
 
 func (w *spoolWriter) Write(data []byte) (int, error) {
@@ -228,7 +250,10 @@ func (w *spoolWriter) Close() error {
 	}
 	w.closed = true
 
-	syncErr := w.file.Sync()
+	var syncErr error
+	if w.syncOnClose {
+		syncErr = w.spool.syncFile(w.file)
+	}
 	closeErr := w.file.Close()
 	if w.failed || syncErr != nil || closeErr != nil {
 		w.spool.used -= w.written

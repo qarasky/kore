@@ -5,13 +5,16 @@ use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
 use chrono::Utc;
+use serde::Serialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::ApiError;
 use crate::api::monitors::load;
-use crate::metrics::{history, ingest, iso_millis, sql_time_millis};
+use crate::metrics::{history, iso_millis, sql_time_millis};
 
 /// GET /api/v1/monitors/metrics/latest?ids=4,5,6
 ///
@@ -106,7 +109,7 @@ pub async fn latest_bulk(
 pub async fn latest_one(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let monitor = load(&state.pool, id).await?;
 
     if let Some(sample) = state.metrics.latest_json(monitor.id) {
@@ -116,21 +119,47 @@ pub async fn latest_one(
             "time": sample["time"],
             "metrics": sample["metrics"],
             "cpuPeak10m": sample["cpuPeak10m"],
-        })));
+        }))
+        .into_response());
     }
 
-    match ingest::load_latest(&state.pool, monitor.id).await {
-        Some((time, metrics)) => Ok(Json(json!({
-            "ok": true,
-            "monitorId": monitor.id,
-            "time": time,
-            "metrics": metrics,
-        }))),
+    // The archived fallback is emitted as stored JSON: `RawValue` validates
+    // the payload without building a DOM, and serialization writes it once.
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT time, payload FROM metrics_raw
+          WHERE monitor_id = ? ORDER BY time DESC, id DESC LIMIT 1",
+    )
+    .bind(monitor.id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal)?;
+
+    match row.and_then(|(time, payload)| {
+        RawValue::from_string(payload)
+            .ok()
+            .map(|metrics| LatestSample {
+                ok: true,
+                monitor_id: monitor.id,
+                time,
+                metrics,
+            })
+    }) {
+        Some(sample) => Ok(Json(sample).into_response()),
         None => Err(ApiError::not_found(format!(
             "No metrics recorded for monitor {} yet.",
             monitor.id
         ))),
     }
+}
+
+/// One archived sample in the API shape.
+#[derive(Serialize)]
+pub struct LatestSample {
+    ok: bool,
+    #[serde(rename = "monitorId")]
+    monitor_id: i64,
+    time: String,
+    metrics: Box<RawValue>,
 }
 
 /// GET /api/v1/monitors/{id}/metrics/summary?hours=
@@ -241,7 +270,7 @@ pub async fn raw(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Query(params): Query<HashMap<String, String>>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<RawSamples>, ApiError> {
     let monitor = load(&state.pool, id).await?;
 
     let mut hours = 24.0_f64;
@@ -279,19 +308,41 @@ pub async fn raw(
     let mut metrics = Vec::new();
     for (time, payload) in rows.into_iter().take(limit) {
         // Skip an unreadable row rather than failing the whole window.
-        if let Ok(value) = serde_json::from_str::<Value>(&payload) {
-            metrics.push(json!({ "time": time, "metrics": value }));
+        if let Ok(metrics_value) = RawValue::from_string(payload) {
+            metrics.push(RawSample {
+                time,
+                metrics: metrics_value,
+            });
         }
     }
+    let count = metrics.len();
 
-    Ok(Json(json!({
-        "ok": true,
-        "monitorId": monitor.id,
-        "count": metrics.len(),
-        "capped": capped,
-        "hours": hours_json,
-        "metrics": metrics,
-    })))
+    Ok(Json(RawSamples {
+        ok: true,
+        monitor_id: monitor.id,
+        count,
+        capped,
+        hours: hours_json,
+        metrics,
+    }))
+}
+
+/// One raw row in the API shape; `metrics` is emitted from the stored text.
+#[derive(Serialize)]
+pub struct RawSample {
+    time: String,
+    metrics: Box<RawValue>,
+}
+
+#[derive(Serialize)]
+pub struct RawSamples {
+    ok: bool,
+    #[serde(rename = "monitorId")]
+    monitor_id: i64,
+    count: usize,
+    capped: bool,
+    hours: Value,
+    metrics: Vec<RawSample>,
 }
 
 fn internal(error: sqlx::Error) -> ApiError {

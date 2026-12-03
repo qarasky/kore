@@ -9,6 +9,17 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 /// bytes. Without it the `-wal` file stays at its peak size forever (a large
 /// delete or an import leaves hundreds of MB behind).
 pub const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+/// Page cache per connection, in KiB (negative means KiB rather than pages).
+const CACHE_SIZE_KIB: i64 = 16 * 1024;
+/// Memory-mapped region for reading the database file, in bytes. WAL is not
+/// mapped; this only removes copies for the main file's index and table
+/// pages, which the read-heavy history and strip queries touch most.
+const MMAP_SIZE_BYTES: i64 = 128 * 1024 * 1024;
+/// Pool connections. SQLite allows one writer, but reads run concurrently
+/// with a writer in WAL: `/healthz`, SSE revalidation and 1 Hz pushes must
+/// not queue behind long strip or cold uptime reads. The previous five left
+/// no headroom for exactly that mix.
+const MAX_CONNECTIONS: u32 = 10;
 
 /// Open (creating when missing) the SQLite database and run migrations.
 ///
@@ -20,6 +31,10 @@ pub const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 /// worst roll back the last few commits — never corrupt the database. FULL
 /// fsyncs on every commit, which at 1 Hz telemetry from a fleet is most of
 /// the write path's cost and lengthens every write-lock hold.
+///
+/// Temporary tables (the grouped strip and rollup aggregates) stay in
+/// memory instead of spilling to disk, and the bounded page cache plus
+/// mmap keep index walks off the fsync-heavy path.
 /// The database file in `data_dir`: `koremonitor.db`, or the `flatline.db`
 /// an install from before the rename already has (never both: an existing
 /// old file is kept in place, not renamed under a running backup job).
@@ -44,10 +59,13 @@ pub async fn connect(data_dir: &Path) -> anyhow::Result<SqlitePool> {
         .foreign_keys(true)
         .synchronous(SqliteSynchronous::Normal)
         .pragma("journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES.to_string())
+        .pragma("temp_store", "MEMORY")
+        .pragma("cache_size", (-CACHE_SIZE_KIB).to_string())
+        .pragma("mmap_size", MMAP_SIZE_BYTES.to_string())
         .busy_timeout(Duration::from_secs(5));
 
     let pool = SqlitePoolOptions::new()
-        .max_connections(5)
+        .max_connections(MAX_CONNECTIONS)
         .connect_with(options)
         .await
         .context("open sqlite database")?;
@@ -57,7 +75,27 @@ pub async fn connect(data_dir: &Path) -> anyhow::Result<SqlitePool> {
         .await
         .context("run migrations")?;
 
+    // Record the query plans the first requests are about to need, and apply
+    // the same indexes this process will keep using. `0x10002` asks for
+    // indexes only (no table stats), which is what SQLite recommends after
+    // schema changes; a failure here is not fatal — the next daily pass
+    // retries.
+    if let Err(error) = sqlx::query("PRAGMA optimize=0x10002").execute(&pool).await {
+        tracing::warn!("sqlite: initial PRAGMA optimize failed: {error}");
+    }
+
     Ok(pool)
+}
+
+/// Refresh SQLite's planner statistics after a maintenance pass.
+///
+/// `PRAGMA optimize` without flags runs the analyses the query planner has
+/// asked for and is cheap enough for the daily job; it keeps index choices
+/// sound as tables grow and shrink (prunes, imports, deletions).
+pub async fn optimize(pool: &SqlitePool) {
+    if let Err(error) = sqlx::query("PRAGMA optimize").execute(pool).await {
+        tracing::warn!("sqlite: PRAGMA optimize failed: {error}");
+    }
 }
 
 /// Rows deleted per statement when clearing a monitor's history.

@@ -83,7 +83,13 @@ export function startVersionWatch(options: VersionWatchOptions): () => void {
         }
     }
 
-    const timer = setInterval(() => void check(true), intervalMs);
+    const timer = setInterval(() => {
+        // A hidden tab has nobody to show the "new version" prompt to; skip
+        // the request until it is looked at again.
+        if (typeof document === "undefined" || !document.hidden) {
+            void check(true);
+        }
+    }, intervalMs);
     const onVisible = () => {
         if (typeof document !== "undefined" && !document.hidden) {
             void check(false);
@@ -92,7 +98,11 @@ export function startVersionWatch(options: VersionWatchOptions): () => void {
     if (typeof document !== "undefined") {
         document.addEventListener("visibilitychange", onVisible);
     }
-    const unsubscribe = options.onResync?.(() => void check(false));
+    const unsubscribe = options.onResync?.(() => {
+        if (typeof document === "undefined" || !document.hidden) {
+            void check(false);
+        }
+    });
     void check(true);
 
     function stop() {

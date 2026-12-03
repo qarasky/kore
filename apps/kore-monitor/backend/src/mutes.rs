@@ -13,6 +13,8 @@
 //! publish `invalidate` when a change returns true.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -25,6 +27,93 @@ use crate::heartbeats::{DOWN, PENDING};
 /// a lost update could keep a recovered monitor in a snapshot and silence its
 /// next outage.
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Subjects that have a mute row, cached per database file.
+///
+/// The push path asks "is this host muted?" on every sample. A miss is the
+/// common case, and it used to cost a query; this set answers it in memory.
+/// A miss is authoritative because every writer goes through this module
+/// (one process owns the database), and [`save`]/[`delete`] keep the set in
+/// step. Keying by the pool's database file — not a process-wide set — keeps
+/// two instances in one process (the integration tests) from sharing ids.
+#[derive(Default)]
+struct MuteIndex {
+    /// `false` until the first load from `monitor_mutes` completed.
+    loaded: bool,
+    subjects: HashSet<i64>,
+}
+
+static INDEXES: LazyLock<Mutex<HashMap<PathBuf, Arc<RwLock<MuteIndex>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The index for a pool's database, loaded once from the table.
+async fn index(pool: &SqlitePool) -> sqlx::Result<Arc<RwLock<MuteIndex>>> {
+    let key = pool.connect_options().get_filename().to_path_buf();
+    let shared = {
+        let mut indexes = INDEXES.lock().unwrap();
+        Arc::clone(
+            indexes
+                .entry(key)
+                .or_insert_with(|| Arc::new(RwLock::new(MuteIndex::default()))),
+        )
+    };
+    if shared.read().unwrap().loaded {
+        return Ok(shared);
+    }
+
+    let rows: Vec<i64> = sqlx::query_scalar("SELECT monitor_id FROM monitor_mutes")
+        .fetch_all(pool)
+        .await?;
+    {
+        let mut index = shared.write().unwrap();
+        // A concurrent load may have won; its snapshot includes the same
+        // table, so only install ours once.
+        if !index.loaded {
+            index.subjects = rows.into_iter().collect();
+            index.loaded = true;
+        }
+    }
+    Ok(shared)
+}
+
+/// Whether a subject may be muted. `false` is definitive for this process.
+async fn may_be_muted(pool: &SqlitePool, subject: i64) -> sqlx::Result<bool> {
+    Ok(index(pool)
+        .await?
+        .read()
+        .unwrap()
+        .subjects
+        .contains(&subject))
+}
+
+/// Record a subject as muted in the in-memory index.
+fn index_save(pool: &SqlitePool, subject: i64) {
+    let shared = index_cached(pool);
+    let mut index = shared.write().unwrap();
+    if index.loaded {
+        index.subjects.insert(subject);
+    }
+}
+
+/// Drop a subject from the in-memory index.
+fn index_delete(pool: &SqlitePool, subject: i64) {
+    let shared = index_cached(pool);
+    let mut index = shared.write().unwrap();
+    if index.loaded {
+        index.subjects.remove(&subject);
+    }
+}
+
+/// The already-created index for a database, without loading it.
+fn index_cached(pool: &SqlitePool) -> Arc<RwLock<MuteIndex>> {
+    let key = pool.connect_options().get_filename().to_path_buf();
+    let mut indexes = INDEXES.lock().unwrap();
+    Arc::clone(
+        indexes
+            .entry(key)
+            .or_insert_with(|| Arc::new(RwLock::new(MuteIndex::default()))),
+    )
+}
 
 /// Disk-full level when the monitor has no disk alert threshold: the
 /// Superboard card's "hot" level.
@@ -154,6 +243,9 @@ pub async fn list(pool: &SqlitePool) -> sqlx::Result<Vec<Mute>> {
 
 /// Insert or replace a mute row.
 pub(crate) async fn save(pool: &SqlitePool, mute: &Mute) -> sqlx::Result<()> {
+    // Load the index before the write so a concurrent first read can never
+    // install a snapshot taken before this row committed.
+    index(pool).await?;
     sqlx::query(
         "INSERT INTO monitor_mutes (monitor_id, muted_at, monitors, smart_failed, full_mounts)
          VALUES (?, ?, ?, ?, ?)
@@ -168,6 +260,7 @@ pub(crate) async fn save(pool: &SqlitePool, mute: &Mute) -> sqlx::Result<()> {
     .bind(encode(&mute.full_mounts))
     .execute(pool)
     .await?;
+    index_save(pool, mute.subject);
     Ok(())
 }
 
@@ -189,10 +282,12 @@ fn encode<T: serde::Serialize>(list: &[T]) -> String {
 }
 
 pub(crate) async fn delete(pool: &SqlitePool, subject: i64) -> sqlx::Result<()> {
+    index(pool).await?;
     sqlx::query("DELETE FROM monitor_mutes WHERE monitor_id = ?")
         .bind(subject)
         .execute(pool)
         .await?;
+    index_delete(pool, subject);
     Ok(())
 }
 
@@ -499,6 +594,13 @@ pub async fn on_sample(
     sample: &Value,
     disk_threshold: Option<i64>,
 ) -> sqlx::Result<SampleChange> {
+    // The common case by far: the subject has no mute row. Answer from the
+    // per-database index instead of querying on every 1 Hz sample. Only
+    // `on_sample` takes this shortcut; the rarer reads that need a full
+    // snapshot (`coverage`, `host_muted`) still go to the table.
+    if !may_be_muted(pool, subject).await? {
+        return Ok(SampleChange::None);
+    }
     let _guard = LOCK.lock().await;
     let Some(mut mute) = get(pool, subject).await? else {
         return Ok(SampleChange::None);
@@ -583,5 +685,79 @@ mod tests {
         tree.insert(1, vec![(2, "group".into()), (3, "http".into())]);
         tree.insert(2, vec![(4, "push".into()), (1, "group".into())]);
         assert_eq!(leaves(&tree, 1), vec![3, 4]);
+    }
+
+    #[tokio::test]
+    async fn the_mute_index_is_per_database_and_follows_writes() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let a = crate::db::connect(first.path()).await.unwrap();
+        let b = crate::db::connect(second.path()).await.unwrap();
+        let insert = |pool: &SqlitePool| {
+            let pool = pool.clone();
+            async move {
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO monitors (name, type) VALUES ('host', 'push') RETURNING id",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                id
+            }
+        };
+        // Both databases have a monitor id 1: the caches must not collide.
+        let id_a = insert(&a).await;
+        let id_b = insert(&b).await;
+        assert_eq!(id_a, id_b);
+
+        assert!(!may_be_muted(&a, id_a).await.unwrap());
+        let mute = Mute {
+            subject: id_a,
+            muted_at: crate::heartbeats::now_millis(),
+            monitors: vec![id_a],
+            smart_failed: Vec::new(),
+            full_mounts: Vec::new(),
+        };
+        save(&a, &mute).await.unwrap();
+        assert!(may_be_muted(&a, id_a).await.unwrap(), "a mute is indexed");
+        assert!(
+            !may_be_muted(&b, id_b).await.unwrap(),
+            "another database's id 1 is unaffected"
+        );
+
+        // The push fast path sees the mute and ends it on a new disk.
+        let sample = json!({"smart": {"disks": [{"device": "/dev/sda", "health": "failed"}]}});
+        assert!(matches!(
+            on_sample(&a, id_a, &sample, None).await.unwrap(),
+            SampleChange::Ended(_)
+        ));
+        assert!(
+            !may_be_muted(&a, id_a).await.unwrap(),
+            "an ended mute leaves the index without another load"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unmuted_subject_skips_the_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::connect(dir.path()).await.unwrap();
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO monitors (name, type) VALUES ('host', 'push') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            on_sample(
+                &pool,
+                id,
+                &json!({"disk": [{"mount": "/", "percent": 99.0}]}),
+                None
+            )
+            .await
+            .unwrap(),
+            SampleChange::None
+        );
     }
 }

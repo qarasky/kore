@@ -216,6 +216,96 @@ func testUploadClient(t *testing.T, serverURL string) *UploadClient {
 	return client
 }
 
+// The pacer sleeps only the remaining budget (never penalising slow links)
+// and aborts cleanly on context cancellation.
+func TestUploadPacerBudgetAndCancellation(t *testing.T) {
+	clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var slept []time.Duration
+	pacer := &uploadPacer{
+		bytesPerSecond: 1 << 20,
+		now:            func() time.Time { return clock },
+		sleep: func(ctx context.Context, duration time.Duration) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			slept = append(slept, duration)
+			clock = clock.Add(duration)
+			return nil
+		},
+	}
+	const chunk = 512 << 10 // 500 ms at 1 MiB/s
+
+	for _, step := range []struct {
+		advance time.Duration
+		sleeps  int
+	}{{0, 0}, {0, 1}, {3 * time.Second, 1}, {0, 2}} {
+		clock = clock.Add(step.advance)
+		if err := pacer.wait(context.Background(), chunk); err != nil {
+			t.Fatal(err)
+		}
+		if len(slept) != step.sleeps {
+			t.Fatalf("slept = %v, want %d sleeps", slept, step.sleeps)
+		}
+	}
+	if slept[0] != 500*time.Millisecond || slept[1] != 500*time.Millisecond {
+		t.Fatalf("unexpected sleep durations: %v", slept)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := pacer.wait(ctx, chunk); !errors.Is(err, context.Canceled) {
+		t.Fatalf("wait on cancelled ctx = %v, want context.Canceled", err)
+	}
+}
+
+// The prefetch producer streams ordered chunks with exact digests, resumes
+// from an arbitrary offset, and stops without blocking when cancelled early.
+func TestChunkStreamOrderResumeAndStop(t *testing.T) {
+	data := make([]byte, 2*uploadChunkBytes+1234)
+	for i := range data {
+		data[i] = byte(i * 7)
+	}
+	path := filepath.Join(t.TempDir(), "bundle.age")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	buffers := [2][]byte{make([]byte, uploadChunkBytes), make([]byte, uploadChunkBytes)}
+	stream := startChunkStream(context.Background(), file, int64(len(data)), 0, buffers)
+	var offset int64
+	chunks := 0
+	for chunk := range stream.chunks {
+		if chunk.err != nil {
+			t.Fatal(chunk.err)
+		}
+		want := data[offset : offset+chunk.size]
+		digest := sha256.Sum256(want)
+		if chunk.offset != offset || !bytes.Equal(chunk.buffer, want) || chunk.digest != hex.EncodeToString(digest[:]) {
+			t.Fatalf("chunk mismatch at offset %d", offset)
+		}
+		offset += chunk.size
+		chunks++
+	}
+	stream.stop()
+	if offset != int64(len(data)) || chunks != 3 {
+		t.Fatalf("streamed %d chunks ending at %d", chunks, offset)
+	}
+
+	// Resume mid-file and verify stop() releases a blocked producer.
+	start := int64(uploadChunkBytes + 10)
+	resumed := startChunkStream(context.Background(), file, int64(len(data)), start, buffers)
+	first, ok := <-resumed.chunks
+	if !ok || first.err != nil || first.offset != start {
+		t.Fatalf("resume chunk = %+v (ok=%v)", first, ok)
+	}
+	resumed.stop()
+}
+
 func TestUploadResumesAfterLostResponses(t *testing.T) {
 	fake := newFakeUploadServer(t)
 	fake.dropStartOnce = true

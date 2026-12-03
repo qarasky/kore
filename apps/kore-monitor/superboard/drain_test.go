@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -21,7 +20,7 @@ func drainTestServer(t *testing.T, failFirst int) (*httptest.Server, func() []fl
 	failures := 0
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
+		body := readPushBody(t, r)
 		var envelope struct {
 			Metrics Payload `json:"metrics"`
 		}
@@ -82,7 +81,7 @@ func rejectionServer(t *testing.T, status int, rejectFirst int) (*httptest.Serve
 	rejections := 0
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
+		body := readPushBody(t, r)
 		var envelope struct {
 			Metrics Payload `json:"metrics"`
 		}

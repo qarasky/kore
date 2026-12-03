@@ -157,6 +157,9 @@ impl Canary {
             return Self::disabled();
         }
         let client = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .connect_timeout(Duration::from_secs(4))
+            .user_agent("KoreMonitor/1.0")
             .timeout(PROBE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()

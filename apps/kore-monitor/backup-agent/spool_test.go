@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -73,4 +75,51 @@ func TestSpoolCountsIntermediateAndBundleBytes(t *testing.T) {
 		t.Fatalf("retained intermediate bytes must still count: %v", err)
 	}
 	_ = fourth.Close()
+}
+
+// Intermediate export files skip fsync; durable bundles fsync on close and
+// release their spool accounting if fsync fails.
+func TestSpoolSyncsOnlyDurableFiles(t *testing.T) {
+	spool, err := NewSpool(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var synced []string
+	var failSync error
+	spool.syncFile = func(file *os.File) error {
+		synced = append(synced, file.Name())
+		return failSync
+	}
+
+	ephemeral, err := spool.Create("objects/000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = ephemeral.Write([]byte("object"))
+	if err := ephemeral.Close(); err != nil || len(synced) != 0 {
+		t.Fatalf("ephemeral close err=%v synced=%v", err, synced)
+	}
+
+	durable, err := spool.CreateDurable("run-1.age")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = durable.Write([]byte("bundle"))
+	if err := durable.Close(); err != nil || len(synced) != 1 || !strings.HasSuffix(synced[0], "run-1.age") {
+		t.Fatalf("durable close err=%v synced=%v", err, synced)
+	}
+	usedBefore := spool.Used()
+
+	failSync = errors.New("disk gone")
+	broken, err := spool.CreateDurable("run-2.age")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = broken.Write([]byte("bundle"))
+	if err := broken.Close(); err == nil {
+		t.Fatal("failed fsync must fail Close")
+	}
+	if spool.Used() != usedBefore {
+		t.Fatalf("failed durable file leaked bytes: used=%d want=%d", spool.Used(), usedBefore)
+	}
 }

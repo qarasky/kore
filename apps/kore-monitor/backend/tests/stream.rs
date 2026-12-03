@@ -47,6 +47,38 @@ async fn stream_sends_ready_then_invalidations() {
 }
 
 #[tokio::test]
+async fn metrics_listeners_are_opted_in() {
+    let h = harness().await;
+
+    // `metrics=0` (roster-only dashboards) must not subscribe to the metrics
+    // ring, so its 64 KB samples are never serialized for this stream.
+    let response = h
+        .app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/api/v1/events?metrics=0",
+            Some(&h.token),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!h.state.events.has_metrics_subscribers());
+    drop(response);
+
+    // The default keeps the Node contract: metrics are delivered.
+    let response = h
+        .app
+        .clone()
+        .oneshot(request("GET", "/api/v1/events", Some(&h.token), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(h.state.events.has_metrics_subscribers());
+}
+
+#[tokio::test]
 async fn stream_caps_are_enforced() {
     let h = harness().await;
 

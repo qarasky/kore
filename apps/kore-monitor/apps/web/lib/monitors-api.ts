@@ -36,8 +36,27 @@ export function fetchMonitors(
 
 /** Every monitor: roster snapshots never silently truncate a larger fleet. */
 export async function fetchAllMonitors(signal?: AbortSignal): Promise<MonitorSummary[]> {
-    const monitors: MonitorSummary[] = [];
-    for (let page = 1; ; page++) {
+    const first = await fetchMonitors({ page: 1, perPage: 200 }, signal);
+    const monitors: MonitorSummary[] = [...first.monitors];
+    if (!first.pagination.hasMore) {
+        return monitors;
+    }
+    const totalPages = first.pagination.totalPages;
+    if (Number.isInteger(totalPages) && totalPages > 1) {
+        // The first page says how many remain: fetch them together instead of
+        // walking a big fleet 200 at a time, one round trip after another.
+        const rest = await Promise.all(
+            Array.from({ length: totalPages - 1 }, (_, index) =>
+                fetchMonitors({ page: index + 2, perPage: 200 }, signal)
+            )
+        );
+        for (const page of rest) {
+            monitors.push(...page.monitors);
+        }
+        return monitors;
+    }
+    // An older backend that does not count pages: follow `hasMore`.
+    for (let page = 2; ; page++) {
         const result = await fetchMonitors({ page, perPage: 200 }, signal);
         monitors.push(...result.monitors);
         if (!result.pagination.hasMore) {

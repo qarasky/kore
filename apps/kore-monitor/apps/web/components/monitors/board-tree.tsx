@@ -21,7 +21,6 @@ function NodeView({ node, depth }: { node: BoardNode; depth: number }) {
                 isCursor={view.cursorId === node.id}
                 flashSeq={view.cueRows.has(node.id) ? view.cueSeq : 0}
                 calm={view.calm}
-                now={view.now}
             />
         );
     }

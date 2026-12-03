@@ -6,12 +6,50 @@
  * pointing at it through `parent`. These helpers turn that flat list into
  * paths, subtree sets and picker options without duplicating the tree logic
  * that lives in components/Dashboard.tsx.
+ *
+ * `groupPath` called once per row rebuilt the group map every time (O(N²)
+ * over a roster). Callers that need many paths build them once with
+ * `groupPaths` and read the map.
  */
 
 import type { MonitorSummary } from "./monitor-types";
 
 /** How deep a parent chain is walked before giving up on a cycle. */
 const MAX_DEPTH = 64;
+
+/** Groups only, by id. */
+export function groupMap(monitors: MonitorSummary[]): Map<number, MonitorSummary> {
+    const groups = new Map<number, MonitorSummary>();
+    for (const monitor of monitors) {
+        if (monitor.type === "group") {
+            groups.set(monitor.id, monitor);
+        }
+    }
+    return groups;
+}
+
+/**
+ * Full path of one group from a prebuilt group map.
+ * @param groups Group monitors by id (see {@link groupMap})
+ * @param id Group monitor id
+ * @returns Path string, or null
+ */
+export function groupPathOf(groups: ReadonlyMap<number, MonitorSummary>, id: number | null | undefined): string | null {
+    if (id == null) {
+        return null;
+    }
+    const names: string[] = [];
+    let cursor: number | null | undefined = id;
+    for (let depth = 0; depth < MAX_DEPTH && cursor != null; depth++) {
+        const group = groups.get(cursor);
+        if (!group) {
+            break;
+        }
+        names.unshift(group.name);
+        cursor = group.parent;
+    }
+    return names.length ? names.join(" / ") : null;
+}
 
 /**
  * Full path of a group, outermost first: "work / directory.example".
@@ -24,18 +62,39 @@ export function groupPath(monitors: MonitorSummary[], id: number | null | undefi
     if (id == null) {
         return null;
     }
-    const groups = new Map(monitors.filter((m) => m.type === "group").map((m) => [m.id, m]));
-    const names: string[] = [];
-    let cursor: number | null | undefined = id;
-    for (let depth = 0; depth < MAX_DEPTH && cursor != null; depth++) {
-        const group = groups.get(cursor);
-        if (!group) {
-            break;
+    return groupPathOf(groupMap(monitors), id);
+}
+
+/**
+ * Every group's full path, computed in one walk. Use this when a caller needs
+ * paths for many monitors: `monitors.map(m => groupPath(monitors, m.parent))`
+ * rebuilds the group map once per monitor.
+ * @param monitors Full roster
+ * @returns Group id to full path
+ */
+export function groupPaths(monitors: MonitorSummary[]): Map<number, string> {
+    const groups = groupMap(monitors);
+    const paths = new Map<number, string>();
+    const resolve = (id: number, trail: Set<number>): string | null => {
+        const cached = paths.get(id);
+        if (cached !== undefined) {
+            return cached;
         }
-        names.unshift(group.name);
-        cursor = group.parent;
+        const group = groups.get(id);
+        if (!group || trail.has(id)) {
+            return null;
+        }
+        trail.add(id);
+        const parent = group.parent != null && group.parent !== id ? resolve(group.parent, trail) : null;
+        trail.delete(id);
+        const path = parent ? `${parent} / ${group.name}` : group.name;
+        paths.set(id, path);
+        return path;
+    };
+    for (const id of groups.keys()) {
+        resolve(id, new Set());
     }
-    return names.length ? names.join(" / ") : null;
+    return paths;
 }
 
 /**
@@ -51,7 +110,12 @@ export function descendantGroupIds(monitors: MonitorSummary[], id: number): Set<
         if (monitor.type !== "group" || monitor.parent == null) {
             continue;
         }
-        children.set(monitor.parent, [...(children.get(monitor.parent) ?? []), monitor.id]);
+        const list = children.get(monitor.parent);
+        if (list) {
+            list.push(monitor.id);
+        } else {
+            children.set(monitor.parent, [monitor.id]);
+        }
     }
 
     const seen = new Set<number>([id]);
@@ -82,9 +146,10 @@ export interface GroupOption {
  */
 export function groupOptions(monitors: MonitorSummary[], excludeSubtreeOf?: number | null): GroupOption[] {
     const excluded = excludeSubtreeOf != null ? descendantGroupIds(monitors, excludeSubtreeOf) : new Set<number>();
+    const paths = groupPaths(monitors);
     return monitors
         .filter((m) => m.type === "group" && !excluded.has(m.id))
-        .map((m) => ({ value: String(m.id), label: groupPath(monitors, m.id) ?? m.name }))
+        .map((m) => ({ value: String(m.id), label: paths.get(m.id) ?? m.name }))
         .sort((a, b) => a.label.localeCompare(b.label));
 }
 

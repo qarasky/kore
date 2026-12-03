@@ -86,7 +86,7 @@ type RestoreExecutor interface {
 	RestoreDatabase(ctx context.Context, target RestorePostgresTarget, database string, dump io.Reader) error
 	TableCounts(ctx context.Context, target RestorePostgresTarget, database string) (map[string]int64, error)
 	BucketEmpty(ctx context.Context, target RestoreS3Target) (bool, error)
-	PutObject(ctx context.Context, target RestoreS3Target, key, contentType string, body *os.File, size int64) error
+	PutObject(ctx context.Context, target RestoreS3Target, key, contentType string, body io.Reader, size int64) error
 	ListObjects(ctx context.Context, target RestoreS3Target) (map[string]int64, error)
 	ObjectDigest(ctx context.Context, target RestoreS3Target, key string) (int64, string, string, error)
 	Extensions(ctx context.Context, target RestorePostgresTarget, database string) ([]string, error)
@@ -286,7 +286,13 @@ func compareRestoreWith(ctx context.Context, bundlePath, identityFile string, ta
 		}
 		byBucket[entry.Bucket][entry.Key] = entry
 	}
-	for sourceBucket, expected := range byBucket {
+	sourceBuckets := make([]string, 0, len(byBucket))
+	for sourceBucket := range byBucket {
+		sourceBuckets = append(sourceBuckets, sourceBucket)
+	}
+	sort.Strings(sourceBuckets)
+	for _, sourceBucket := range sourceBuckets {
+		expected := byBucket[sourceBucket]
 		targetSource := targetForBucket(target, sourceBucket)
 		actual, err := executor.ListObjects(ctx, targetSource)
 		if err != nil {
@@ -298,13 +304,23 @@ func compareRestoreWith(ctx context.Context, bundlePath, identityFile string, ta
 			report.Error = err.Error()
 			return report, err
 		}
-		for key, entry := range expected {
-			size, digest, contentType, err := executor.ObjectDigest(ctx, targetSource, key)
-			if err != nil {
+
+		// Read digests with bounded concurrency, then validate in sorted key
+		// order so a failure always reports the same first difference.
+		keys := make([]string, 0, len(expected))
+		for key := range expected {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		digests := fetchObjectDigests(ctx, executor, targetSource, keys)
+		for index, key := range keys {
+			entry := expected[key]
+			result := digests[index]
+			if result.err != nil {
 				report.Error = "target object read failed"
-				return report, err
+				return report, result.err
 			}
-			if size != entry.Size || digest != entry.SHA256 {
+			if result.size != entry.Size || result.digest != entry.SHA256 {
 				err := fmt.Errorf("bucket %q object %q body does not match", targetSource.Bucket, key)
 				report.Error = err.Error()
 				return report, err
@@ -313,7 +329,7 @@ func compareRestoreWith(ctx context.Context, bundlePath, identityFile string, ta
 			if expectedType == "" {
 				expectedType = "application/octet-stream"
 			}
-			if contentType != expectedType {
+			if result.contentType != expectedType {
 				err := fmt.Errorf("bucket %q object %q content type does not match", targetSource.Bucket, key)
 				report.Error = err.Error()
 				return report, err
@@ -356,6 +372,52 @@ func compareRestoreWith(ctx context.Context, bundlePath, identityFile string, ta
 	report.RestoreStatus = "passed"
 	report.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 	return report, nil
+}
+
+// compareObjectWorkers bounds the digest reads of one compare pass. Eight
+// concurrent GETs keep an SSD and a local Garage busy without opening enough
+// connections to exhaust a default Garage's file limit.
+const compareObjectWorkers = 8
+
+type objectDigestResult struct {
+	size        int64
+	digest      string
+	contentType string
+	err         error
+}
+
+func fetchObjectDigests(ctx context.Context, executor RestoreExecutor, target RestoreS3Target, keys []string) []objectDigestResult {
+	results := make([]objectDigestResult, len(keys))
+	if len(keys) == 0 {
+		return results
+	}
+	workers := compareObjectWorkers
+	if len(keys) < workers {
+		workers = len(keys)
+	}
+	indices := make(chan int)
+	var group sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for index := range indices {
+				size, digest, contentType, err := executor.ObjectDigest(ctx, target, keys[index])
+				results[index] = objectDigestResult{
+					size:        size,
+					digest:      digest,
+					contentType: contentType,
+					err:         err,
+				}
+			}
+		}()
+	}
+	for index := range keys {
+		indices <- index
+	}
+	close(indices)
+	group.Wait()
+	return results
 }
 
 // RestoreGlobals is separate and explicit: cluster globals are not restored
@@ -576,17 +638,31 @@ func restoreEntries(ctx context.Context, bundlePath, identityFile, work string, 
 	return requireCleanEnd(decrypted)
 }
 
+// inlineRestoreBytes is the largest S3 object verified and restored from
+// memory. Smaller objects skip creating, chmodding, seeking and removing a
+// temporary file each; larger ones still spill to disk so a 32 GiB entry
+// never has to fit in RAM.
+const inlineRestoreBytes = int64(4 << 20)
+
 func restoreObject(ctx context.Context, archive *tar.Reader, entry Entry, work string, target RestoreS3Target, executor RestoreExecutor) error {
+	contentType := entry.ContentType
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	if entry.Size >= 0 && entry.Size <= inlineRestoreBytes {
+		data, err := readVerifiedEntry(archive, entry)
+		if err != nil {
+			return err
+		}
+		return executor.PutObject(ctx, target, entry.Key, contentType, bytes.NewReader(data), entry.Size)
+	}
+
 	temporary, err := spillVerifiedEntry(archive, entry, work)
 	if err != nil {
 		return err
 	}
 	name := temporary.Name()
 	defer os.Remove(name)
-	contentType := entry.ContentType
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
 	err = executor.PutObject(ctx, target, entry.Key, contentType, temporary, entry.Size)
 	closeErr := temporary.Close()
 	if err != nil {
@@ -595,9 +671,26 @@ func restoreObject(ctx context.Context, archive *tar.Reader, entry Entry, work s
 	return closeErr
 }
 
+// readVerifiedEntry reads an entry that fits in memory and checks its size
+// and SHA-256 before any target write, matching spillVerifiedEntry's guard.
+func readVerifiedEntry(archive io.Reader, entry Entry) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(archive, entry.Size+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) != entry.Size {
+		return nil, fmt.Errorf("entry %q does not match the manifest", entry.Path)
+	}
+	digest := sha256.Sum256(data)
+	if hex.EncodeToString(digest[:]) != entry.SHA256 {
+		return nil, fmt.Errorf("entry %q does not match the manifest", entry.Path)
+	}
+	return data, nil
+}
+
 // spillVerifiedEntry writes one archive entry to a private temporary file and
 // verifies its size and SHA-256 before any target write. Database dumps and
-// objects share this guard.
+// objects larger than inlineRestoreBytes share this guard.
 func spillVerifiedEntry(archive *tar.Reader, entry Entry, work string) (*os.File, error) {
 	temporary, err := os.CreateTemp(work, "entry-*")
 	if err != nil {
@@ -609,7 +702,9 @@ func spillVerifiedEntry(archive *tar.Reader, entry Entry, work string) (*os.File
 		return nil, err
 	}
 	hasher := sha256.New()
-	written, err := io.Copy(io.MultiWriter(temporary, hasher), archive)
+	buffer := ioBufferPool.Get().([]byte)
+	defer ioBufferPool.Put(buffer)
+	written, err := io.CopyBuffer(io.MultiWriter(temporary, hasher), archive, buffer)
 	if err != nil {
 		_ = temporary.Close()
 		_ = os.Remove(temporary.Name())
@@ -815,7 +910,7 @@ func (d dockerRestoreExecutor) BucketEmpty(ctx context.Context, target RestoreS3
 	return len(output.Contents) == 0, nil
 }
 
-func (d dockerRestoreExecutor) PutObject(ctx context.Context, target RestoreS3Target, key, contentType string, body *os.File, size int64) error {
+func (d dockerRestoreExecutor) PutObject(ctx context.Context, target RestoreS3Target, key, contentType string, body io.Reader, size int64) error {
 	client, err := d.s3Client(ctx, target)
 	if err != nil {
 		return err
@@ -844,7 +939,9 @@ func (d dockerRestoreExecutor) ObjectDigest(ctx context.Context, target RestoreS
 	}
 	defer output.Body.Close()
 	hasher := sha256.New()
-	size, err := io.Copy(hasher, output.Body)
+	buffer := ioBufferPool.Get().([]byte)
+	size, err := io.CopyBuffer(hasher, output.Body, buffer)
+	ioBufferPool.Put(buffer)
 	if err != nil {
 		return 0, "", "", err
 	}

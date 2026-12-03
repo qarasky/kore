@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"filippo.io/age"
 )
@@ -66,7 +68,7 @@ func (f *fakeRestoreExecutor) TableCounts(ctx context.Context, target RestorePos
 	return map[string]int64{}, nil
 }
 
-func (f *fakeRestoreExecutor) PutObject(ctx context.Context, target RestoreS3Target, key, contentType string, body *os.File, size int64) error {
+func (f *fakeRestoreExecutor) PutObject(ctx context.Context, target RestoreS3Target, key, contentType string, body io.Reader, size int64) error {
 	f.writes++
 	if f.putErrAt > 0 && f.writes == f.putErrAt {
 		return errors.New("put failed")
@@ -332,6 +334,93 @@ func TestRestoreKeysAndContentTypesExactly(t *testing.T) {
 	}
 }
 
+// Small S3 objects are verified and restored from memory; only entries above
+// the inline limit pay for a temporary file.
+func TestRestoreSmallObjectsStayInMemory(t *testing.T) {
+	identity, identityFile := testIdentity(t)
+	fixture := newFixture(t)
+	objects := make(map[string][]byte)
+	for index := 0; index < 20; index++ {
+		objects[fmt.Sprintf("k%02d", index)] = bytes.Repeat([]byte{byte(index)}, 1024)
+	}
+	bundle := makeRestoreBundle(t, identity, objects, false, false)
+	target := mustLoadTarget(t, writeRestoreTarget(t, fixture, "acme-media", "restore-media", "", "", false))
+	executor := &recordingTempExecutor{}
+
+	report, err := restoreBundleWith(context.Background(), bundle, identityFile, target, executor)
+	if err != nil || report.RestoreStatus != "passed" {
+		t.Fatalf("report=%+v err=%v", report, err)
+	}
+	if len(executor.puts) != len(objects) {
+		t.Fatalf("puts = %d, want %d", len(executor.puts), len(objects))
+	}
+	if len(executor.spilled) != 0 {
+		t.Fatalf("small objects were spilled to disk: %v", executor.spilled)
+	}
+}
+
+type concurrentDigestExecutor struct {
+	fakeRestoreExecutor
+	delay time.Duration
+
+	mu        sync.Mutex
+	active    int
+	maxActive int
+}
+
+func (c *concurrentDigestExecutor) ObjectDigest(ctx context.Context, target RestoreS3Target, key string) (int64, string, string, error) {
+	c.mu.Lock()
+	c.active++
+	if c.active > c.maxActive {
+		c.maxActive = c.active
+	}
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.active--
+		c.mu.Unlock()
+	}()
+	time.Sleep(c.delay)
+	return c.fakeRestoreExecutor.ObjectDigest(ctx, target, key)
+}
+
+func TestCompareReadsObjectsConcurrentlyAndDeterministically(t *testing.T) {
+	identity, identityFile := testIdentity(t)
+	fixture := newFixture(t)
+	objects := make(map[string][]byte)
+	for index := 0; index < 16; index++ {
+		objects[fmt.Sprintf("k%02d", index)] = bytes.Repeat([]byte("x"), 100+index)
+	}
+	bundle := makeRestoreBundle(t, identity, objects, false, false)
+	target := mustLoadTarget(t, writeRestoreTarget(t, fixture, "acme-media", "restore-media", "", "", false))
+	restored := &fakeRestoreExecutor{}
+	if _, err := restoreBundleWith(context.Background(), bundle, identityFile, target, restored); err != nil {
+		t.Fatal(err)
+	}
+
+	executor := &concurrentDigestExecutor{fakeRestoreExecutor: *restored, delay: 2 * time.Millisecond}
+	report, err := compareRestoreWith(context.Background(), bundle, identityFile, target, executor)
+	if err != nil || report.RestoreStatus != "passed" {
+		t.Fatalf("comparison = %+v err=%v", report, err)
+	}
+	if executor.maxActive < 2 || executor.maxActive > compareObjectWorkers {
+		t.Fatalf("maxActive = %d, want in [2, %d]", executor.maxActive, compareObjectWorkers)
+	}
+
+	// Corrupt two keys: sorted-first mismatch must win consistently.
+	for i := range restored.puts {
+		if restored.puts[i].key == "k01" || restored.puts[i].key == "k07" {
+			restored.puts[i].body[0] ^= 0xFF
+		}
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		report, err := compareRestoreWith(context.Background(), bundle, identityFile, target, restored)
+		if err == nil || !strings.Contains(report.Error, `object "k01" body does not match`) {
+			t.Fatalf("attempt %d: err=%v report=%q", attempt, err, report.Error)
+		}
+	}
+}
+
 func TestPartialRestoreNeverClaimsVerification(t *testing.T) {
 	identity, identityFile := testIdentity(t)
 	fixture := newFixture(t)
@@ -428,24 +517,32 @@ func TestKeygenRefusesOverwrite(t *testing.T) {
 	}
 }
 
-// recordingTempExecutor records where decrypted entries were spilled.
+// recordingTempExecutor records where decrypted entries were spilled. Small
+// objects restored from memory leave no file behind.
 type recordingTempExecutor struct {
 	fakeRestoreExecutor
 	spilled []string
 }
 
-func (r *recordingTempExecutor) PutObject(ctx context.Context, target RestoreS3Target, key, contentType string, body *os.File, size int64) error {
-	r.spilled = append(r.spilled, body.Name())
+func (r *recordingTempExecutor) PutObject(ctx context.Context, target RestoreS3Target, key, contentType string, body io.Reader, size int64) error {
+	if file, ok := body.(*os.File); ok {
+		r.spilled = append(r.spilled, file.Name())
+	}
 	return r.fakeRestoreExecutor.PutObject(ctx, target, key, contentType, body, size)
 }
 
 // Review L4: decrypted entries of up to 8 GiB went to os.TempDir, which may
 // be a small tmpfs. They now go to a private directory under the configured
-// tempDir (default: next to the bundle) that is removed afterwards.
+// tempDir (default: next to the bundle) that is removed afterwards. Small S3
+// objects stay in memory, so this uses an object above the inline limit.
 func TestRestoreSpillsIntoConfiguredTempDir(t *testing.T) {
 	identity, identityFile := testIdentity(t)
 	fixture := newFixture(t)
-	bundle := makeRestoreBundle(t, identity, map[string][]byte{"a": []byte("one"), "b": []byte("two")}, false, false)
+	large := bytes.Repeat([]byte("x"), int(inlineRestoreBytes)+1)
+	bundle := makeRestoreBundle(t, identity, map[string][]byte{
+		"small": []byte("one"),
+		"large": large,
+	}, false, false)
 	target := mustLoadTarget(t, writeRestoreTarget(t, fixture, "acme-media", "restore-media", "", "", false))
 	target.TempDir = t.TempDir()
 	executor := &recordingTempExecutor{}
@@ -454,8 +551,8 @@ func TestRestoreSpillsIntoConfiguredTempDir(t *testing.T) {
 	if err != nil || report.RestoreStatus != "passed" {
 		t.Fatalf("report=%+v err=%v", report, err)
 	}
-	if len(executor.spilled) != 2 {
-		t.Fatalf("spilled = %v", executor.spilled)
+	if len(executor.spilled) != 1 {
+		t.Fatalf("spilled = %v, want exactly the large object", executor.spilled)
 	}
 	for _, path := range executor.spilled {
 		if !strings.HasPrefix(path, target.TempDir+string(os.PathSeparator)) {

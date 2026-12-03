@@ -1,9 +1,19 @@
 "use client";
 
-import { KoreProvider } from "@qarasky/kore-ui";
+import { LinkProvider, ThemeProvider } from "@qarasky/kore-ui";
 import Link from "next/link";
 
-/** kore-ui's setup: Next's Link for its links, the tooltip delay group and the toast region. */
+/**
+ * The light, page-wide setup: kore-ui's theme and Next's Link.
+ *
+ * Tooltips and toasts are mounted only where they are used (the admin shell
+ * and the Superboard, see `components/overlays-provider.tsx`): public status
+ * pages and the sign-in screen do not use them and must not download them.
+ */
 export function Providers({ children }: { children: React.ReactNode }) {
-    return <KoreProvider linkComponent={Link}>{children}</KoreProvider>;
+    return (
+        <ThemeProvider>
+            <LinkProvider component={Link}>{children}</LinkProvider>
+        </ThemeProvider>
+    );
 }

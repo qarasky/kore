@@ -130,10 +130,10 @@ export function MetricBar({
             <div className="metric-track mt-2 h-2 overflow-hidden rounded-full bg-track">
                 <div
                     className={cn(
-                        "h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none",
+                        "h-full w-full origin-left rounded-full transition-transform duration-300 motion-reduce:transition-none",
                         FILL[resolved]
                     )}
-                    style={{ width: safe === null ? "0%" : `${safe}%` }}
+                    style={{ transform: `scaleX(${safe === null ? 0 : safe / 100})` }}
                 />
             </div>
         </div>

@@ -18,7 +18,7 @@ FROM node:26-trixie-slim AS prune
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 WORKDIR /repo
 COPY . .
-RUN bun x turbo@2.11.11 prune @kore/monitor-web --docker
+RUN --mount=type=cache,target=/root/.bun/install/cache bun x turbo@2.11.11 prune @kore/monitor-web --docker
 
 FROM node:26-trixie-slim AS build
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
@@ -35,11 +35,20 @@ ARG KOREMONITOR_BUILD_ID=
 ARG FLATLINE_BUILD_ID=
 # Both ids reach next.config.ts, which prefers KOREMONITOR_BUILD_ID.
 ENV API_URL=${API_URL} KOREMONITOR_BUILD_ID=${KOREMONITOR_BUILD_ID} FLATLINE_BUILD_ID=${FLATLINE_BUILD_ID}
-RUN bun run --cwd apps/kore-monitor/apps/web build
+# The build cache survives image rebuilds: an unchanged page is not recompiled.
+# Nothing here uses next/image (images.unoptimized is true), so drop sharp/@img
+# if another workspace hoisted them into the standalone trace.
+RUN --mount=type=cache,target=/app/apps/kore-monitor/apps/web/.next/cache \
+    bun run --cwd apps/kore-monitor/apps/web build \
+    && rm -rf apps/kore-monitor/apps/web/.next/standalone/node_modules/sharp \
+              apps/kore-monitor/apps/web/.next/standalone/node_modules/@img
 
 FROM node:26-trixie-slim AS release
 WORKDIR /app
+# A 256 MB heap is enough for the standalone server and keeps one container
+# from taking the host's memory down with it.
 ENV NODE_ENV=production \
+    NODE_OPTIONS="--max-old-space-size=256" \
     NEXT_TELEMETRY_DISABLED=1 \
     HOSTNAME=0.0.0.0 \
     PORT=3000 \
@@ -51,6 +60,6 @@ COPY --from=build /app/apps/kore-monitor/apps/web/.next/static ./apps/kore-monit
 COPY --from=build /app/apps/kore-monitor/apps/web/public ./apps/kore-monitor/apps/web/public
 USER node
 EXPOSE 3000
-HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD ["node", "-e", "fetch('http://127.0.0.1:3000/build').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 CMD ["node", "apps/kore-monitor/apps/web/server.js"]

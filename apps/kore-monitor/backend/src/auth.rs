@@ -174,14 +174,14 @@ impl From<sqlx::Error> for VerifyError {
 }
 
 /// A small map whose entries expire, bounded so junk input cannot grow it.
-struct Expiring<V> {
+pub(crate) struct Expiring<V> {
     entries: HashMap<String, (Instant, V)>,
     ttl: Duration,
     cap: usize,
 }
 
 impl<V: Clone> Expiring<V> {
-    fn new(ttl: Duration, cap: usize) -> Self {
+    pub(crate) fn new(ttl: Duration, cap: usize) -> Self {
         Self {
             entries: HashMap::new(),
             ttl,
@@ -189,7 +189,7 @@ impl<V: Clone> Expiring<V> {
         }
     }
 
-    fn get(&mut self, key: &str) -> Option<V> {
+    pub(crate) fn get(&mut self, key: &str) -> Option<V> {
         match self.entries.get(key) {
             Some((at, value)) if at.elapsed() < self.ttl => Some(value.clone()),
             Some(_) => {
@@ -200,7 +200,7 @@ impl<V: Clone> Expiring<V> {
         }
     }
 
-    fn insert(&mut self, key: String, value: V) {
+    pub(crate) fn insert(&mut self, key: String, value: V) {
         if self.entries.len() >= self.cap && !self.entries.contains_key(&key) {
             let ttl = self.ttl;
             self.entries.retain(|_, (at, _)| at.elapsed() < ttl);
@@ -217,7 +217,7 @@ impl<V: Clone> Expiring<V> {
         self.entries.insert(key, (Instant::now(), value));
     }
 
-    fn remove(&mut self, key: &str) {
+    pub(crate) fn remove(&mut self, key: &str) {
         self.entries.remove(key);
     }
 }
@@ -654,6 +654,7 @@ pub async fn still_valid(
 /// against the provider's keys (audience = this app's client id) and tied
 /// to an account that already signed in through SSO. Machine credentials
 /// never take this path; they are not JWTs.
+#[allow(clippy::result_large_err)]
 pub async fn kore_bearer(
     pool: &SqlitePool,
     sso: &crate::sso::Sso,

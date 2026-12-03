@@ -12,28 +12,14 @@ import {
     InlineMessage,
     Input,
     LoadingState,
-    StatusDot,
-    type Status,
 } from "@qarasky/kore-ui";
 import { Search } from "lucide-react";
 import { ApiError } from "@/lib/api";
 import type { MonitorSummary } from "@/lib/monitor-types";
 import { fetchAllMonitors, fetchMonitorLinks, replaceMonitorLinks } from "@/lib/monitors-api";
-import { buildLinkCandidates, linkTone, type LinkCandidate } from "@/lib/links";
+import { buildLinkCandidates, type LinkCandidate } from "@/lib/links";
 
-/** Link tone -> kore-ui StatusDot state. */
-const LINK_DOT: Record<ReturnType<typeof linkTone>, Status> = {
-    up: "up",
-    bad: "down",
-    pending: "warn",
-    maintenance: "maint",
-    neutral: "off",
-};
-
-/** Status mark for a monitor status, shared with the card chips. Decorative: the name or a word goes with it. */
-export function LinkStatusDot({ status }: { status: number }) {
-    return <StatusDot status={LINK_DOT[linkTone(status)]} aria-hidden="true" className="shrink-0" />;
-}
+import { LinkStatusDot } from "./link-status-dot";
 
 /**
  * Searchable checklist of groups and monitors to link to a server.

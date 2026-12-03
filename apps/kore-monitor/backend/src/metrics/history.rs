@@ -5,21 +5,17 @@
 //! repeated Docker inventories — and the summary buckets them into a
 //! bounded series the charts can plot.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::SqlitePool;
+use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use crate::metrics::{iso_millis, metric_time};
 
 pub const MAX_HISTORY_ROWS: usize = 50_000;
 /// Metric keys, in the order the stats and series use.
 pub const FIELDS: [&str; 4] = ["cpu", "ram", "gpu", "vram"];
-
-/// SQLite expression guarding a possibly-corrupt payload (JSON_VALID keeps
-/// one bad row from failing a whole request).
-const PAYLOAD: &str = "CASE WHEN json_valid(payload) THEN payload ELSE '{}' END";
 
 /// Clamp a stored reading to a 0-100 percentage, or None when it is absent
 /// or nonsense. Charts must never plot a corrupt value as a real load.
@@ -40,19 +36,38 @@ pub fn percentage_f64(value: f64) -> Option<f64> {
         .filter(|value| (0.0..=100.0).contains(value))
 }
 
-/// One raw row with only the scalar readings extracted.
+/// One raw row with only the scalar readings. New rows carry the four
+/// percentages in `cpu`/`ram`/`gpu`/`vram` columns; only a row written
+/// before migration 20 (all four NULL) falls back to the JSON payload.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ScalarRow {
     pub time: String,
     pub cpu: Option<f64>,
     pub ram: Option<f64>,
+    /// 1 when the sample reported a GPU, 0 when it did not.
     pub gpu_available: Option<i64>,
     pub gpu: Option<f64>,
-    pub vram_used: Option<f64>,
-    pub vram_total: Option<f64>,
+    /// VRAM percentage (used / total), not bytes.
+    pub vram: Option<f64>,
+}
+
+/// Covering-index row from `metrics_raw_scalar_idx`.
+#[derive(Debug, sqlx::FromRow)]
+struct CoveringScalarRow {
+    id: i64,
+    time: String,
+    cpu: Option<f64>,
+    ram: Option<f64>,
+    gpu: Option<f64>,
+    vram: Option<f64>,
 }
 
 /// Raw samples in a window, newest first, scalar readings only.
+///
+/// Reads solely from the covering index `metrics_raw_scalar_idx` so modern
+/// rows never touch the table B-tree or 15-64 KB payload overflow pages.
+/// Only rows written before migration 20 (all four scalar columns NULL) pay
+/// a batched fallback fetch of `payload`.
 pub async fn scalar_rows(
     pool: &SqlitePool,
     monitor_id: i64,
@@ -60,29 +75,72 @@ pub async fn scalar_rows(
     to: &str,
     limit: usize,
 ) -> sqlx::Result<Vec<ScalarRow>> {
-    let sql = format!(
-        "SELECT time,
-             CAST(json_extract({PAYLOAD}, '$.cpu.percent') AS REAL) AS cpu,
-             CAST(json_extract({PAYLOAD}, '$.mem.percent') AS REAL) AS ram,
-             CASE WHEN json_extract({PAYLOAD}, '$.gpu.available') IN (1, 'true') THEN 1 ELSE 0 END AS gpu_available,
-             CAST(COALESCE(json_extract({PAYLOAD}, '$.gpu.gpus[0].util'),
-                           json_extract({PAYLOAD}, '$.gpu.util')) AS REAL) AS gpu,
-             CAST(COALESCE(json_extract({PAYLOAD}, '$.gpu.gpus[0].memUsed'),
-                           json_extract({PAYLOAD}, '$.gpu.memUsed')) AS REAL) AS vram_used,
-             CAST(COALESCE(json_extract({PAYLOAD}, '$.gpu.gpus[0].memTotal'),
-                           json_extract({PAYLOAD}, '$.gpu.memTotal')) AS REAL) AS vram_total
+    let raw: Vec<CoveringScalarRow> = sqlx::query_as(
+        "SELECT id, time, cpu, ram, gpu, vram
          FROM metrics_raw
          WHERE monitor_id = ? AND time >= ? AND time <= ?
-         ORDER BY time DESC, id DESC LIMIT ?"
-    );
+         ORDER BY time DESC, id DESC LIMIT ?",
+    )
+    .bind(monitor_id)
+    .bind(from)
+    .bind(to)
+    .bind(limit as i64)
+    .fetch_all(pool)
+    .await?;
 
-    sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(monitor_id)
-        .bind(from)
-        .bind(to)
-        .bind(limit as i64)
-        .fetch_all(pool)
-        .await
+    let mut legacy_positions: HashMap<i64, usize> = HashMap::new();
+    let mut rows = Vec::with_capacity(raw.len());
+    for (idx, row) in raw.into_iter().enumerate() {
+        let legacy =
+            row.cpu.is_none() && row.ram.is_none() && row.gpu.is_none() && row.vram.is_none();
+        if legacy {
+            legacy_positions.insert(row.id, idx);
+        }
+        let gpu_available = if row.gpu.is_some() || row.vram.is_some() {
+            Some(1)
+        } else {
+            Some(0)
+        };
+        rows.push(ScalarRow {
+            time: row.time,
+            cpu: row.cpu,
+            ram: row.ram,
+            gpu_available,
+            gpu: row.gpu,
+            vram: row.vram,
+        });
+    }
+
+    if !legacy_positions.is_empty() {
+        let ids: Vec<i64> = legacy_positions.keys().copied().collect();
+        for chunk in ids.chunks(500) {
+            let mut qb =
+                QueryBuilder::<Sqlite>::new("SELECT id, payload FROM metrics_raw WHERE id IN (");
+            let mut separated = qb.separated(", ");
+            for id in chunk {
+                separated.push_bind(*id);
+            }
+            separated.push_unseparated(")");
+            let payloads: Vec<(i64, String)> = qb.build_query_as().fetch_all(pool).await?;
+            for (id, payload) in payloads {
+                if let Some(&pos) = legacy_positions.get(&id) {
+                    let parsed = readings_from_payload(&payload);
+                    let target = &mut rows[pos];
+                    target.cpu = parsed.cpu;
+                    target.ram = parsed.ram;
+                    target.gpu = parsed.gpu;
+                    target.vram = parsed.vram;
+                    target.gpu_available = if parsed.gpu.is_some() || parsed.vram.is_some() {
+                        Some(1)
+                    } else {
+                        Some(0)
+                    };
+                }
+            }
+        }
+    }
+
+    Ok(rows)
 }
 
 /// One hourly rollup row.
@@ -150,17 +208,10 @@ impl Readings {
 }
 
 /// Turn one extracted SQL row into readings, applying the GPU availability
-/// rule and the VRAM used/total ratio.
+/// rule. The column values are already percentages; the clamp still applies
+/// so a corrupt reading never becomes a plotted load.
 pub fn readings(row: &ScalarRow) -> Readings {
     let available = row.gpu_available.unwrap_or(0) == 1;
-    let vram = if available {
-        match (row.vram_used, row.vram_total) {
-            (Some(used), Some(total)) if total > 0.0 => percentage_f64(used / total * 100.0),
-            _ => None,
-        }
-    } else {
-        None
-    };
     Readings {
         cpu: row.cpu.and_then(percentage_f64),
         ram: row.ram.and_then(percentage_f64),
@@ -169,17 +220,110 @@ pub fn readings(row: &ScalarRow) -> Readings {
         } else {
             None
         },
-        vram,
+        vram: if available {
+            row.vram.and_then(percentage_f64)
+        } else {
+            None
+        },
     }
 }
 
-/// Extract readings from a raw stored payload (used by the rollup, which
-/// reads payloads rather than dialect-specific SQL).
-pub fn readings_from_payload(payload: &str) -> Readings {
-    let Ok(metrics) = serde_json::from_str::<Value>(payload) else {
-        return Readings::default();
-    };
+/// A lightweight decode of the readings out of a raw payload.
+///
+/// The rollup only falls back to this for rows written before the scalar
+/// columns (all four NULL); parsing into these few fields instead of a
+/// `serde_json::Value` avoids a DOM for the whole 15-64 KB payload.
+/// A field decoder that treats a wrong-typed value as absent.
+///
+/// The rollup fallback reads old, agent-written payloads; one odd value (a
+/// bool where a number belongs) must not discard the readings that are
+/// fine. The whole payload must still be valid JSON — only field type
+/// mismatches are swallowed.
+fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(T::deserialize(deserializer).unwrap_or_default())
+}
 
+#[derive(Debug, Default, Deserialize)]
+struct RawMetrics {
+    #[serde(default, deserialize_with = "lenient")]
+    cpu: Option<RawPercent>,
+    #[serde(default, deserialize_with = "lenient")]
+    mem: Option<RawPercent>,
+    #[serde(default, deserialize_with = "lenient")]
+    gpu: Option<RawGpu>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawPercent {
+    #[serde(default, deserialize_with = "lenient")]
+    percent: Option<RawNumber>,
+}
+
+/// A reading may arrive as a number or a numeric string.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawNumber {
+    Number(f64),
+    Text(String),
+}
+
+impl RawNumber {
+    fn value(&self) -> Option<f64> {
+        match self {
+            RawNumber::Number(number) => Some(*number),
+            RawNumber::Text(text) => text.parse().ok(),
+        }
+    }
+}
+
+/// `gpu.available` has appeared as a bool and as 0/1 in real payloads.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawBool {
+    Bool(bool),
+    Number(f64),
+}
+
+impl RawBool {
+    fn is_true(&self) -> bool {
+        match self {
+            RawBool::Bool(value) => *value,
+            RawBool::Number(value) => *value != 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawGpu {
+    #[serde(default, deserialize_with = "lenient")]
+    available: Option<RawBool>,
+    #[serde(default, deserialize_with = "lenient")]
+    gpus: Vec<RawGpuReading>,
+    #[serde(default, deserialize_with = "lenient")]
+    util: Option<RawNumber>,
+    #[serde(default, rename = "memUsed", deserialize_with = "lenient")]
+    mem_used: Option<f64>,
+    #[serde(default, rename = "memTotal", deserialize_with = "lenient")]
+    mem_total: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawGpuReading {
+    #[serde(default, deserialize_with = "lenient")]
+    util: Option<RawNumber>,
+    #[serde(default, rename = "memUsed", deserialize_with = "lenient")]
+    mem_used: Option<f64>,
+    #[serde(default, rename = "memTotal", deserialize_with = "lenient")]
+    mem_total: Option<f64>,
+}
+
+/// Readings from a decoded payload value (ingest, which already owns the
+/// value). Walks the value in place — no clone and no second parse.
+pub fn readings_from_metrics(metrics: &Value) -> Readings {
     let gpu = metrics.get("gpu");
     let first = gpu
         .and_then(|gpu| gpu.get("gpus"))
@@ -188,8 +332,11 @@ pub fn readings_from_payload(payload: &str) -> Readings {
         .or(gpu);
     let available = gpu
         .and_then(|gpu| gpu.get("available"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .is_some_and(|value| match value {
+            Value::Bool(value) => *value,
+            Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+            _ => false,
+        });
 
     let used = first
         .and_then(|gpu| gpu.get("memUsed"))
@@ -209,6 +356,63 @@ pub fn readings_from_payload(payload: &str) -> Readings {
             .and_then(percentage),
         gpu: if available {
             first.and_then(|gpu| gpu.get("util")).and_then(percentage)
+        } else {
+            None
+        },
+        vram: if available {
+            match (used, total) {
+                (Some(used), Some(total)) if total > 0.0 => percentage_f64(used / total * 100.0),
+                _ => None,
+            }
+        } else {
+            None
+        },
+    }
+}
+
+/// Extract readings from a raw stored payload (the rollup's legacy fallback,
+/// and the history/rollup unit tests).
+pub fn readings_from_payload(payload: &str) -> Readings {
+    let Ok(metrics) = serde_json::from_str::<RawMetrics>(payload) else {
+        return Readings::default();
+    };
+
+    let available = metrics
+        .gpu
+        .as_ref()
+        .and_then(|gpu| gpu.available.as_ref())
+        .is_some_and(RawBool::is_true);
+    let (util, used, total) = match metrics.gpu.as_ref() {
+        Some(gpu) => {
+            let first = gpu.gpus.first();
+            let util = first
+                .and_then(|gpu| gpu.util.as_ref())
+                .and_then(RawNumber::value)
+                .or_else(|| gpu.util.as_ref().and_then(RawNumber::value));
+            (
+                util,
+                first.and_then(|gpu| gpu.mem_used).or(gpu.mem_used),
+                first.and_then(|gpu| gpu.mem_total).or(gpu.mem_total),
+            )
+        }
+        None => (None, None, None),
+    };
+
+    Readings {
+        cpu: metrics
+            .cpu
+            .as_ref()
+            .and_then(|cpu| cpu.percent.as_ref())
+            .and_then(RawNumber::value)
+            .and_then(percentage_f64),
+        ram: metrics
+            .mem
+            .as_ref()
+            .and_then(|mem| mem.percent.as_ref())
+            .and_then(RawNumber::value)
+            .and_then(percentage_f64),
+        gpu: if available {
+            util.and_then(percentage_f64)
         } else {
             None
         },
@@ -273,7 +477,7 @@ fn summarize(values: &mut [f64]) -> Option<Stats> {
     if values.is_empty() {
         return None;
     }
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    values.sort_unstable_by(f64::total_cmp);
     let percentile = |p: f64| {
         let index = ((p * values.len() as f64).ceil() as usize).saturating_sub(1);
         values[index.min(values.len() - 1)]
@@ -297,10 +501,14 @@ fn summarize_readings(
     to_ms: i64,
     points: usize,
 ) -> Summary {
+    let points = points.max(1);
     let span = (to_ms - from_ms).max(0);
     let bucket_ms = (((span as f64) / points as f64).ceil() as i64).max(1000);
 
-    let mut buckets: BTreeMap<usize, [Vec<f64>; 4]> = BTreeMap::new();
+    // Fixed-size accumulators instead of a BTreeMap: the bucket index is
+    // already clamped into `0..points`, so insertion order is irrelevant and
+    // an ordered map only added allocations and comparisons per reading.
+    let mut buckets: Vec<([f64; 4], [usize; 4])> = vec![([0.0; 4], [0; 4]); points];
     let mut values: [Vec<f64>; 4] = std::array::from_fn(|_| Vec::new());
     let mut first: Option<i64> = None;
     let mut last: Option<i64> = None;
@@ -316,25 +524,26 @@ fn summarize_readings(
 
         let index = (((*time - from_ms) as f64 / bucket_ms as f64).floor() as isize)
             .clamp(0, points as isize - 1) as usize;
-        let bucket = buckets
-            .entry(index)
-            .or_insert_with(|| std::array::from_fn(|_| Vec::new()));
+        let (sums, counts) = &mut buckets[index];
         for (slot, value) in reading.as_array().into_iter().enumerate() {
             if let Some(value) = value {
                 values[slot].push(value);
-                bucket[slot].push(value);
+                sums[slot] += value;
+                counts[slot] += 1;
             }
         }
     }
 
     let series = buckets
-        .into_iter()
-        .map(|(index, bucket)| SeriesPoint {
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, counts))| counts.iter().any(|count| *count > 0))
+        .map(|(index, (sums, counts))| SeriesPoint {
             time: iso_millis(from_ms + index as i64 * bucket_ms),
-            cpu: average(&bucket[0]),
-            ram: average(&bucket[1]),
-            gpu: average(&bucket[2]),
-            vram: average(&bucket[3]),
+            cpu: average(sums[0], counts[0]),
+            ram: average(sums[1], counts[1]),
+            gpu: average(sums[2], counts[2]),
+            vram: average(sums[3], counts[3]),
         })
         .collect();
 
@@ -353,11 +562,8 @@ fn summarize_readings(
     }
 }
 
-fn average(values: &[f64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    Some(values.iter().sum::<f64>() / values.len() as f64)
+fn average(sum: f64, count: usize) -> Option<f64> {
+    (count > 0).then(|| sum / count as f64)
 }
 
 /// Build the summary over raw reading rows.
@@ -467,8 +673,7 @@ mod tests {
             ram,
             gpu_available: None,
             gpu: None,
-            vram_used: None,
-            vram_total: None,
+            vram: None,
         }
     }
 
@@ -504,6 +709,59 @@ mod tests {
         let none = readings_from_payload(&json!({ "gpu": { "available": false } }).to_string());
         assert!(none.gpu.is_none() && none.vram.is_none());
         assert!(readings_from_payload("not json").is_empty());
+    }
+
+    #[test]
+    fn column_readings_are_used_without_the_payload() {
+        let row = ScalarRow {
+            time: "2026-10-12 20:40:53.538".to_string(),
+            cpu: Some(42.5),
+            ram: Some(60.0),
+            gpu_available: Some(1),
+            gpu: Some(30.0),
+            vram: Some(25.0),
+        };
+        let reading = readings(&row);
+        assert_eq!(reading.cpu, Some(42.5));
+        assert_eq!(reading.ram, Some(60.0));
+        assert_eq!(reading.gpu, Some(30.0));
+        assert_eq!(reading.vram, Some(25.0));
+
+        // A GPU column with no availability bit stays absent.
+        let no_gpu = ScalarRow {
+            gpu_available: Some(0),
+            gpu: Some(99.0),
+            vram: Some(99.0),
+            ..row
+        };
+        assert!(no_gpu.gpu.is_some());
+        let reading = readings(&no_gpu);
+        assert!(reading.gpu.is_none() && reading.vram.is_none());
+        assert_eq!(reading.cpu, Some(42.5), "other columns survive");
+    }
+
+    #[test]
+    fn payload_readings_accept_strings_and_numeric_availability() {
+        let payload = json!({
+            "cpu": { "percent": "95" },
+            "mem": { "percent": 55.0 },
+            "gpu": { "available": 1, "gpus": [ { "util": 40.0, "memUsed": 50, "memTotal": 200 } ] }
+        });
+        let reading = readings_from_payload(&payload.to_string());
+        assert_eq!(reading.cpu, Some(95.0));
+        assert_eq!(reading.ram, Some(55.0));
+        assert_eq!(reading.gpu, Some(40.0));
+        assert_eq!(reading.vram, Some(25.0));
+
+        // One wrong-typed field must not discard the others.
+        let odd = json!({
+            "cpu": { "percent": 11.0 },
+            "mem": "not an object",
+            "gpu": { "util": true, "memUsed": 1, "memTotal": 2 }
+        });
+        let reading = readings_from_payload(&odd.to_string());
+        assert_eq!(reading.cpu, Some(11.0));
+        assert!(reading.ram.is_none() && reading.gpu.is_none());
     }
 
     #[test]

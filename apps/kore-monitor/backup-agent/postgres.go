@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // PostgresMetadata is collected from the same snapshot that produces the
@@ -246,7 +247,7 @@ func (d dockerPostgresExecutor) stream(command *exec.Cmd, output io.Writer) erro
 	if err := command.Start(); err != nil {
 		return errors.New("start database command")
 	}
-	_, copyErr := io.Copy(output, stdout)
+	_, copyErr := io.CopyBuffer(output, stdout, make([]byte, ioBufferBytes))
 	if copyErr != nil {
 		// The child blocks once the pipe is full after the spool cap is hit.
 		// Kill it before Wait so a bounded spool failure is reported promptly.
@@ -265,17 +266,19 @@ func (d dockerPostgresExecutor) stream(command *exec.Cmd, output io.Writer) erro
 // to the shared export state.
 func exportPostgresInto(ctx context.Context, source PostgresSource, spool *Spool, state *exportState, executor PostgresExecutor) error {
 	for _, database := range source.Databases {
-		snapshot, err := executor.OpenSnapshot(ctx, source, database)
+		// The counts query and pg_dump both read one exported snapshot. Run
+		// them together so the snapshot is held for one pass instead of two,
+		// and cancel whichever is still running if the other fails.
+		snapshotCtx, cancel := context.WithCancel(ctx)
+		snapshot, err := executor.OpenSnapshot(snapshotCtx, source, database)
 		if err != nil {
+			cancel()
 			return fmt.Errorf("open postgres snapshot for %q", database)
 		}
 
 		metadata, metaErr := snapshot.Metadata(ctx)
-		var counts map[string]int64
-		if metaErr == nil {
-			counts, metaErr = snapshot.TableCounts(ctx, metadata.Tables)
-		}
 		if metaErr != nil {
+			cancel()
 			_ = snapshot.Close()
 			return fmt.Errorf("read postgres metadata for %q", database)
 		}
@@ -283,14 +286,48 @@ func exportPostgresInto(ctx context.Context, source PostgresSource, spool *Spool
 		path := state.databasePath()
 		writer, err := spool.Create(path)
 		if err != nil {
+			cancel()
 			_ = snapshot.Close()
 			return err
 		}
-		dumpErr := executor.Dump(ctx, source, database, snapshot.ID(), writer)
+
+		type countsResult struct {
+			counts map[string]int64
+			err    error
+		}
+		countsDone := make(chan countsResult, 1)
+		var countsFailed atomic.Bool
+		go func() {
+			counts, err := snapshot.TableCounts(snapshotCtx, metadata.Tables)
+			if err != nil {
+				countsFailed.Store(true)
+				cancel()
+			}
+			countsDone <- countsResult{counts: counts, err: err}
+		}()
+
+		dumpErr := executor.Dump(snapshotCtx, source, database, snapshot.ID(), writer)
+		if dumpErr != nil {
+			cancel()
+		}
 		closeErr := writer.Close()
-		_ = snapshot.Close()
 		if dumpErr == nil {
 			dumpErr = closeErr
+		}
+		counts := <-countsDone
+		_ = snapshot.Close()
+		cancel()
+
+		if dumpErr != nil && !countsFailed.Load() {
+			_ = spool.Remove(path)
+			if errors.Is(dumpErr, ErrSpoolLimit) {
+				return dumpErr
+			}
+			return fmt.Errorf("export postgres database %q failed", database)
+		}
+		if counts.err != nil {
+			_ = spool.Remove(path)
+			return fmt.Errorf("read postgres metadata for %q", database)
 		}
 		if dumpErr != nil {
 			_ = spool.Remove(path)
@@ -312,7 +349,7 @@ func exportPostgresInto(ctx context.Context, source PostgresSource, spool *Spool
 			ServerVersion: metadata.ServerVersion,
 			ClientVersion: metadata.ClientVersion,
 			Extensions:    metadata.Extensions,
-			TableCounts:   counts,
+			TableCounts:   counts.counts,
 		})
 	}
 

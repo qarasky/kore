@@ -232,7 +232,7 @@ A bundle is not a single point-in-time snapshot of the whole application:
 - Each PostgreSQL database is dumped from one exported snapshot, and its
   recorded table counts come from the same snapshot. Different databases,
   globals and the bucket are captured at different moments.
-- The S3 bucket is read object by object while the application keeps
+- The S3 bucket is read with bounded concurrency while the application keeps
   writing. An object listed but deleted before it could be read is recorded
   under `vanished` in the manifest and is not restored; an object that
   changed after listing (ETag/size/412) still fails the export.
@@ -253,7 +253,9 @@ defaults to 8 GiB, including concurrently retained intermediate files. Each
 exported file is deleted from the spool as soon as it is in the
 bundle, so a run needs about one copy of the data plus the largest single file
 (before 0.3.3 it needed two copies, and an 8 GiB cap held only about 4 GiB of
-data). Set `spoolMaxBytes` to the data size plus headroom. A bundle is at most
+data). Since 0.3.6 the intermediate export files are not fsynced individually;
+only the finished bundle and the pending descriptor are. Set `spoolMaxBytes`
+to the data size plus headroom. A bundle is at most
 32 GiB and 400,000 entries (8 GiB and 100,000 before 0.3.4; the receiver and the
 agent enforce the same cap), so a bucket larger than that needs its own agent
 instance. Upload chunks are at most 8 MiB. The receiver keeps 100 GiB free
@@ -368,9 +370,10 @@ write:
 
 `tempDir` (optional, absolute, an existing real directory) holds each
 decrypted entry, up to 32 GiB, while it is verified and restored; put it on the
-target's disk, not on a tmpfs. Without it a private `.flatline-restore-*`
-directory next to the bundle is used. Either way it is mode 0700 and removed
-afterwards.
+target's disk, not on a tmpfs. S3 objects of 4 MiB or less are verified in
+memory and never touch this directory. Without `tempDir` a private
+`.flatline-restore-*` directory next to the bundle is used. Either way it is
+mode 0700 and removed afterwards.
 
 Objects are PUT to the exact original keys with recorded content types. A
 partial failure leaves scratch data for inspection and reports `restoreStatus:

@@ -9,15 +9,30 @@
 //! ignored: Kore ID is the only browser sign-in now. The column stays in the
 //! schema; operator tokens authenticate `/api/v1` as bearer credentials.
 
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+
 use rand::Rng;
 use sqlx::SqlitePool;
 
-use crate::auth::{Principal, hash_token};
+use crate::auth::{Expiring, Principal, hash_token};
 
 /// An account session ends after this many days without use.
 pub const ACCOUNT_SESSION_DAYS: i64 = 30;
 /// Prefix of a session id, so one is never mistaken for a token.
 pub const SESSION_PREFIX: &str = "fls_";
+/// The database write that slides a session happens at most once per this
+/// interval per session id; the idle check in [`resolve`] already gates it,
+/// but concurrent requests used to each spawn their own UPDATE.
+const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
+const TOUCH_CAP: usize = 4096;
+
+/// Sessions whose `last_used_at` was written recently, so a page full of
+/// parallel API calls (each re-resolving the cookie) writes once. Keyed by
+/// the database file and session id: two instances in one process (the
+/// integration tests) reuse the same autoincrement ids in separate files.
+static TOUCHED: LazyLock<Mutex<Expiring<()>>> =
+    LazyLock::new(|| Mutex::new(Expiring::new(TOUCH_INTERVAL, TOUCH_CAP)));
 
 /// Start an account session and return its id, the cookie value. Shown once.
 pub async fn create(pool: &SqlitePool, user_id: i64) -> Result<String, sqlx::Error> {
@@ -68,21 +83,38 @@ pub async fn resolve(pool: &SqlitePool, raw: &str) -> Result<Option<Principal>, 
     }
     if row.idle_seconds >= 60.0 {
         // Off the request path: a busy writer must not fail or stall a valid
-        // session, and a missed touch is retried by the next request.
-        let pool = pool.clone();
-        tokio::spawn(async move {
-            if let Err(error) = touch(&pool, row.id).await {
-                tracing::warn!("sessions: could not record use: {error}");
-            }
-        });
+        // session, and a missed touch is retried by the next request. The
+        // in-memory throttle keeps a burst of parallel requests from
+        // spawning one UPDATE each for the same session.
+        touch(pool, row.id);
     }
     Ok(Some(Principal::Account {
         user_id: row.user_id,
     }))
 }
 
-/// Slide the session forward.
-async fn touch(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
+/// Slide the session forward, at most once per [`TOUCH_INTERVAL`] per id and
+/// off the request path; failures are ignored — this is observability, not
+/// auth.
+fn touch(pool: &SqlitePool, id: i64) {
+    {
+        let key = format!("{id}@{}", pool.connect_options().get_filename().display());
+        let mut touched = TOUCHED.lock().unwrap();
+        if touched.get(&key).is_some() {
+            return;
+        }
+        touched.insert(key, ());
+    }
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        if let Err(error) = record_use(&pool, id).await {
+            tracing::warn!("sessions: could not record use: {error}");
+        }
+    });
+}
+
+/// The write itself.
+async fn record_use(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE sessions SET last_used_at = strftime('%Y-%m-%d %H:%M:%S', 'now') WHERE id = ?",
     )

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -14,7 +15,6 @@ import (
 
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/host"
-	"github.com/shirou/gopsutil/v4/mem"
 	"github.com/shirou/gopsutil/v4/sensors"
 )
 
@@ -100,7 +100,13 @@ func maxSensorTemp(keys []string) float64 {
 	if err != nil {
 		return 0
 	}
+	return maxSensorTempFrom(temps, keys)
+}
 
+// maxSensorTempFrom is maxSensorTemp over an already-read sensor slice, so
+// the 30s worker scans sysfs once and derives CPU and memory temperatures
+// from the same reading.
+func maxSensorTempFrom(temps []sensors.TemperatureStat, keys []string) float64 {
 	best := 0.0
 	for _, t := range temps {
 		key := strings.ToLower(t.SensorKey)
@@ -122,22 +128,26 @@ func maxSensorTemp(keys []string) float64 {
 	return best
 }
 
+// collectTemps returns the CPU and memory temperatures from one sysfs scan.
+func collectTemps() (cpu, memory float64) {
+	temps, err := sensors.SensorsTemperatures()
+	if err != nil {
+		return 0, 0
+	}
+	return maxSensorTempFrom(temps, cpuSensorKeys), maxSensorTempFrom(temps, memSensorKeys)
+}
+
 // collectTemp is a hook for tests: production passes maxSensorTemp.
 var collectTemp = maxSensorTemp
 
 // collectMem reports bytes and percent.
 func collectMem() (Mem, error) {
-	vm, err := mem.VirtualMemory()
+	m, err := readVirtualMemory()
 	if err != nil {
 		return Mem{}, fmt.Errorf("memory: %w", err)
 	}
-
-	return Mem{
-		Total:   vm.Total,
-		Used:    vm.Used,
-		Percent: vm.UsedPercent,
-		Temp:    collectTemp(memSensorKeys),
-	}, nil
+	m.Temp = collectTemp(memSensorKeys)
+	return m, nil
 }
 
 // collectDisk reports every local mount it can read.
@@ -210,6 +220,9 @@ const (
 	gpuBackoffInterval = 5 * time.Minute
 	// How often the same failure is re-logged while it persists.
 	gpuFailureLogInterval = 15 * time.Minute
+	// How long a host without nvidia-smi waits before scanning $PATH again.
+	// Without it every 5s poll re-walks every directory in PATH forever.
+	gpuLookPathBackoff = 10 * time.Minute
 )
 
 // gpuAttemptDue reports whether nvidia-smi should be polled now.
@@ -246,13 +259,33 @@ func gpuNoteFailure(err error) {
 	stats.recordCollectorError("gpu")
 }
 
-// gpuNoteRecovered clears the failure episode and the backoff.
+// gpuNoteMissing handles an absent nvidia-smi: no GPU is not a failure, so
+// the error counter stays put, but $PATH is not rescanned on every 5s poll.
+func gpuNoteMissing() {
+	gpuHealth.mu.Lock()
+	wasFailing := gpuHealth.consecutive > 0
+	gpuHealth.consecutive = 0
+	gpuHealth.nextAttempt = time.Now().Add(gpuLookPathBackoff)
+	gpuHealth.mu.Unlock()
+
+	if wasFailing {
+		stats.recordCollectorRecovered("gpu")
+	}
+}
+
+// gpuNoteRecovered clears the failure episode and the backoff. The healthy
+// path (most hosts, every 5s) must not take the telemetry mutex or move a
+// counter when there is no episode to close.
 func gpuNoteRecovered() {
 	gpuHealth.mu.Lock()
+	wasFailing := gpuHealth.consecutive > 0
 	gpuHealth.consecutive = 0
 	gpuHealth.nextAttempt = time.Time{}
 	gpuHealth.mu.Unlock()
-	stats.recordCollectorRecovered("gpu")
+
+	if wasFailing {
+		stats.recordCollectorRecovered("gpu")
+	}
 }
 
 // collectGPU shells out to nvidia-smi and parses the CSV output.
@@ -271,8 +304,13 @@ func collectGPU() GPU {
 
 	path, err := exec.LookPath("nvidia-smi")
 	if err != nil {
-		// No tool at all: this box has no NVIDIA GPU, which is not a failure.
-		gpuNoteRecovered()
+		if errors.Is(err, exec.ErrNotFound) {
+			// No tool at all: this box has no NVIDIA GPU, which is not a
+			// failure, but scanning $PATH every 5s is pointless.
+			gpuNoteMissing()
+		} else {
+			gpuNoteRecovered()
+		}
 		return GPU{Available: false}
 	}
 

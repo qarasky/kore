@@ -21,5 +21,7 @@ export function proxy(req: NextRequest) {
 }
 
 export const config = {
-    matcher: ["/((?!api/|agent/|_next/|icon.svg|favicon.ico|robots.txt).*)"],
+    // `/build` is polled by every open tab (lib/build-id.ts) and carries no
+    // session; `providers/` is static. Neither needs the gate or its header.
+    matcher: ["/((?!api/|agent/|_next/|providers/|icon.svg|favicon.ico|robots.txt|build$).*)"],
 };

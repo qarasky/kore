@@ -43,3 +43,16 @@ export function withNewMonitorParams(search: string, presets: NewMonitorPresets 
     const text = params.toString();
     return text ? `?${text}` : "";
 }
+
+/**
+ * Open or close the create dialog in place: the URL changes, nothing is
+ * fetched. Browser-only (an event handler calls it).
+ * @param presets The group/type to create, or null to close
+ */
+export function setNewMonitorParams(presets: NewMonitorPresets | null): void {
+    window.history.replaceState(
+        null,
+        "",
+        `${window.location.pathname}${withNewMonitorParams(window.location.search, presets)}`
+    );
+}

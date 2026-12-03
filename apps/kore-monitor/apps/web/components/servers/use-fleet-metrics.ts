@@ -35,6 +35,10 @@ export function useFleetMetrics(ids: number[]): FleetMetrics {
 
     useEffect(() => {
         let cancelled = false;
+        // Membership is checked on every 1 Hz event; a Set keeps that O(1)
+        // where an array scan grew with the fleet.
+        const wanted = idsRef.current;
+        const wantedSet = new Set(wanted);
         const batcher = new EventBatcher<MetricEvent>(METRICS_BATCH_MS, (events) => {
             if (!cancelled) {
                 setState((prev) => ({ ...prev, samples: applyMetricEvents(prev.samples, events) }));
@@ -44,7 +48,6 @@ export function useFleetMetrics(ids: number[]): FleetMetrics {
         document.addEventListener("visibilitychange", onVisibility);
 
         async function snapshot(signal?: AbortSignal) {
-            const wanted = idsRef.current;
             const chunks = chunkIds(wanted);
             const results = await Promise.allSettled(chunks.map((chunk) => fetchLatestMetricsBulk(chunk, signal)));
             if (cancelled) {
@@ -60,7 +63,7 @@ export function useFleetMetrics(ids: number[]): FleetMetrics {
             metrics: true,
             snapshot,
             event: (event) => {
-                if (event.type === "metrics" && idsRef.current.includes(event.monitorId)) {
+                if (event.type === "metrics" && wantedSet.has(event.monitorId)) {
                     batcher.push(event);
                 }
             },

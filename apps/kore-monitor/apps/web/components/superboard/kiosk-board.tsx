@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { BackupAgentSummary, MonitorSummary } from "@/lib/monitor-types";
 import { ageOf, parseTimestamp } from "@/lib/fleet-presentation";
 import {
@@ -66,7 +66,7 @@ function Meter({ label, value }: { label: string; value: number | null }) {
             </div>
             <div className="kiosk-meter-track" aria-hidden="true">
                 <i
-                    style={{ width: `${Math.min(100, Math.max(0, value ?? 0))}%` }}
+                    style={{ transform: `scaleX(${Math.min(100, Math.max(0, value ?? 0)) / 100})` }}
                     data-hot={value !== null && value >= 90 ? true : undefined}
                 />
             </div>
@@ -74,7 +74,7 @@ function Meter({ label, value }: { label: string; value: number | null }) {
     );
 }
 
-function Tile({ tile }: { tile: KioskTile }) {
+const Tile = memo(function Tile({ tile }: { tile: KioskTile }) {
     return (
         <article
             className="kiosk-tile"
@@ -114,7 +114,10 @@ function Tile({ tile }: { tile: KioskTile }) {
             </div>
         </article>
     );
-}
+});
+
+/** Stable empty list, so a server without backup agents keeps its cached tile. */
+const NO_BACKUPS: BackupAgentSummary[] = [];
 
 /**
  * The wall kiosk: a verdict band, one tile per server sized to fill the
@@ -147,15 +150,57 @@ export function KioskBoard({
     liveLostAt: number | null;
     rotateMs: number;
 }) {
-    const tiles = useMemo(
-        () => servers.map((server) => kioskTile(server, backups.get(server.monitor.id) ?? [], covered, now)),
-        [servers, backups, covered, now]
-    );
+    // One tile per server, kept by identity: a metrics batch for server A must
+    // not rebuild (or re-render) the tile of server B.
+    const tileCache = useRef<
+        Map<
+            number,
+            {
+                server: FleetServer;
+                agents: BackupAgentSummary[];
+                covered: ReadonlySet<number>;
+                now: number;
+                tile: KioskTile;
+            }
+        >
+    >(new Map());
+    const tiles = useMemo(() => {
+        const cache = new Map<
+            number,
+            {
+                server: FleetServer;
+                agents: BackupAgentSummary[];
+                covered: ReadonlySet<number>;
+                now: number;
+                tile: KioskTile;
+            }
+        >();
+        const out = servers.map((server) => {
+            const agents = backups.get(server.monitor.id) ?? NO_BACKUPS;
+            const cached = tileCache.current.get(server.monitor.id);
+            const tile =
+                cached &&
+                cached.server === server &&
+                cached.agents === agents &&
+                cached.covered === covered &&
+                cached.now === now
+                    ? cached.tile
+                    : kioskTile(server, agents, covered, now);
+            cache.set(server.monitor.id, { server, agents, covered, now, tile });
+            return tile;
+        });
+        tileCache.current = cache;
+        return out;
+    }, [servers, backups, covered, now]);
     const rosterById = useMemo(() => new Map(roster.map((m) => [m.id, m])), [roster]);
-    const { chips, known: knownChecks } = useMemo(
-        () => kioskChecks(roster, new Set(servers.map((s) => s.monitor.id)), covered, scopeIds),
-        [roster, servers, covered, scopeIds]
-    );
+    // The set of tile ids as a value: metric batches replace the servers array
+    // without changing which servers are on the wall, and the checks strip must
+    // not be rebuilt for that.
+    const serverIdsKey = useMemo(() => servers.map((server) => server.monitor.id).join(","), [servers]);
+    const { chips, known: knownChecks } = useMemo(() => {
+        const ids = new Set(serverIdsKey ? serverIdsKey.split(",").map(Number) : []);
+        return kioskChecks(roster, ids, covered, scopeIds);
+    }, [roster, serverIdsKey, covered, scopeIds]);
     const known = [...kioskMutedHosts(tiles, rosterById), ...knownChecks];
     const verdict = loaded
         ? kioskVerdict(tiles, chips, known.length)

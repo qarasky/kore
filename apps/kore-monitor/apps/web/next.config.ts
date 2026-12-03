@@ -34,6 +34,19 @@ const buildId =
     (process.env.NODE_ENV === "production" ? new Date().toISOString() : "");
 
 const nextConfig: NextConfig = {
+    // Caddy gzips on the way out: compressing twice spends CPU per response
+    // for bytes that are already compressed.
+    compress: false,
+    // Nothing here uses next/image; without the optimizer the server never
+    // loads sharp (and it is trailed out of the standalone output below).
+    images: { unoptimized: true },
+    outputFileTracingExcludes: {
+        "*": ["node_modules/sharp/**", "node_modules/@img/**", "**/node_modules/sharp/**", "**/node_modules/@img/**"],
+    },
+    experimental: {
+        // Both are barrels of hundreds of modules: import only what is used.
+        optimizePackageImports: ["@qarasky/kore-ui", "lucide-react"],
+    },
     env: { NEXT_PUBLIC_KOREMONITOR_BUILD: buildId },
     output: "standalone",
     outputFileTracingRoot: repoRoot,

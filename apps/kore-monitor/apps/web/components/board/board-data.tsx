@@ -60,6 +60,13 @@ export interface BoardData {
     reload: () => Promise<void>;
 }
 
+/** The parts of the board that never change identity: safe to depend on from a memo. */
+export interface BoardDataActions {
+    setError: (message: string | null) => void;
+    setPaused: (paused: boolean) => void;
+    reload: () => Promise<void>;
+}
+
 /**
  * The ended session's way out: a page whose live stream or roster read was
  * refused goes to sign-in, once.
@@ -76,8 +83,16 @@ function leave(_error: ApiError): void {
  * load on each live-hub snapshot and are patched locally by live beats. The
  * agent and backup reads happen once per snapshot (and on `backups` events),
  * never on a timer. Pausing buffers everything until resume (WCAG 2.2.2).
+ *
+ * The value is split three ways so a heartbeat only re-renders what reads it:
+ * the roster and its derived maps (`BoardDataContext`), the callbacks that
+ * never change (`BoardDataActionsContext`), and the server's render time
+ * (`RenderedAtContext`, which seeds every relative-time clock).
  */
-function useBoardDataState(initialMonitors: MonitorSummary[] | null, renderedAt: number): BoardData {
+function useBoardDataState(
+    initialMonitors: MonitorSummary[] | null,
+    renderedAt: number
+): { data: BoardData; actions: BoardDataActions } {
     const [monitors, setMonitors] = useState<MonitorSummary[]>(initialMonitors ?? []);
     const [rosterLoaded, setRosterLoaded] = useState(initialMonitors !== null);
     const [ready, setReady] = useState(false);
@@ -99,12 +114,14 @@ function useBoardDataState(initialMonitors: MonitorSummary[] | null, renderedAt:
     const changedAtRef = useRef<Map<number, number>>(new Map());
     const batcherRef = useRef<EventBatcher<LiveBeat> | null>(null);
     const pausedRef = useRef(false);
+    const hiddenRef = useRef(false);
     const heldRef = useRef<MonitorSummary[] | null>(null);
     const loadEpoch = useRef(0);
     const cueSeq = useRef(0);
     const stripLoading = useRef(false);
     const backlog = useRef<LiveBeat[]>([]);
     const pendingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const cueTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
     const left = useRef(false);
     const onUnauthorized = useCallback((error: ApiError) => {
         if (!left.current) {
@@ -239,6 +256,22 @@ function useBoardDataState(initialMonitors: MonitorSummary[] | null, renderedAt:
             setRosterLoaded(true);
             setReady(true);
             setError(null);
+            // A full snapshot supersedes live change times: drop monitors that
+            // left the roster and ones that are healthy again, so a long-lived
+            // tab does not keep a growing map of forgotten outages.
+            if (changedAtRef.current.size) {
+                const pruned = new Map<number, number>();
+                for (const monitor of next) {
+                    const at = changedAtRef.current.get(monitor.id);
+                    if (at !== undefined && (monitor.status === 0 || monitor.status === 2)) {
+                        pruned.set(monitor.id, at);
+                    }
+                }
+                if (pruned.size !== changedAtRef.current.size) {
+                    changedAtRef.current = pruned;
+                    setChangedAt(pruned);
+                }
+            }
             loadSecondary(next);
         },
         [loadSecondary]
@@ -309,7 +342,11 @@ function useBoardDataState(initialMonitors: MonitorSummary[] | null, renderedAt:
                     const plan = planCues(changed);
                     const seq = ++cueSeq.current;
                     setCue({ seq, rows: new Set(plan.rows), group: plan.group, changed: changed.length });
-                    window.setTimeout(() => {
+                    if (cueTimer.current !== null) {
+                        clearTimeout(cueTimer.current);
+                    }
+                    cueTimer.current = setTimeout(() => {
+                        cueTimer.current = null;
                         setCue((current) =>
                             current.seq === seq ? { ...current, rows: new Set(), group: false } : current
                         );
@@ -324,7 +361,7 @@ function useBoardDataState(initialMonitors: MonitorSummary[] | null, renderedAt:
     useEffect(() => {
         const batcher = new EventBatcher<LiveBeat>(LIVE_BATCH_MS, flush);
         batcherRef.current = batcher;
-        if (pausedRef.current) {
+        if (pausedRef.current || document.hidden) {
             batcher.pause();
         }
         let backupTimer: ReturnType<typeof setTimeout> | null = null;
@@ -365,16 +402,44 @@ function useBoardDataState(initialMonitors: MonitorSummary[] | null, renderedAt:
             if (backupTimer) {
                 clearTimeout(backupTimer);
             }
+            if (pendingTimer.current !== null) {
+                clearTimeout(pendingTimer.current);
+                pendingTimer.current = null;
+            }
+            if (cueTimer.current !== null) {
+                clearTimeout(cueTimer.current);
+                cueTimer.current = null;
+            }
             batcher.dispose();
             batcherRef.current = null;
             stop();
         };
     }, [flush, load, loadBackups, onUnauthorized]);
 
-    // Time moves on (strip window, "for 12m"); paused boards hold still.
+    // A hidden tab hears nothing: hold the queue (it keeps filling) and stop
+    // the clock; on return, apply the backlog in one render and catch up.
+    useEffect(() => {
+        hiddenRef.current = document.hidden;
+        const onVisibility = () => {
+            hiddenRef.current = document.hidden;
+            const batcher = batcherRef.current;
+            if (document.hidden) {
+                batcher?.pause();
+                return;
+            }
+            if (!pausedRef.current) {
+                batcher?.resume();
+                setNow(Date.now());
+            }
+        };
+        document.addEventListener("visibilitychange", onVisibility);
+        return () => document.removeEventListener("visibilitychange", onVisibility);
+    }, []);
+
+    // Time moves on (strip window, "for 12m"); paused boards and hidden tabs hold still.
     useEffect(() => {
         const timer = window.setInterval(() => {
-            if (!pausedRef.current) {
+            if (!pausedRef.current && !document.hidden) {
                 setNow(Date.now());
             }
         }, 30_000);
@@ -396,13 +461,14 @@ function useBoardDataState(initialMonitors: MonitorSummary[] | null, renderedAt:
                 const held = heldRef.current;
                 heldRef.current = null;
                 // The held snapshot supersedes older state; events queued after it apply next.
-                const queued = batcher;
                 monitorsRef.current = held;
                 setMonitors(held);
                 setRosterLoaded(true);
                 loadSecondary(held);
-                queued?.resume();
-            } else {
+                if (!hiddenRef.current) {
+                    batcher?.resume();
+                }
+            } else if (!hiddenRef.current) {
                 batcher?.resume();
             }
         },
@@ -411,34 +477,75 @@ function useBoardDataState(initialMonitors: MonitorSummary[] | null, renderedAt:
 
     const reload = useCallback(() => load(false, undefined, true), [load]);
 
+    // Aligning a strip only moves it when a new bucket begins. Rebuilding the
+    // map for every 30 s tick would hand the board a new `strips` reference,
+    // and every row would re-render for nothing.
+    const alignedRef = useRef<{
+        source: Map<number, Strip>;
+        bucketMs: number;
+        bucket: number;
+        out: Map<number, Strip>;
+    } | null>(null);
     const alignedStrips = useMemo(() => {
+        const cached = alignedRef.current;
+        const bucketMs = strips.size ? (strips.values().next().value as Strip).bucketMs : 0;
+        const bucket = bucketMs > 0 ? Math.floor(now / bucketMs) : 0;
+        if (cached && cached.source === strips && cached.bucketMs === bucketMs && cached.bucket === bucket) {
+            return cached.out;
+        }
         const out = new Map<number, Strip>();
         for (const [id, strip] of strips) {
             out.set(id, alignStrip(strip, now));
         }
+        alignedRef.current = { source: strips, bucketMs, bucket, out };
         return out;
     }, [strips, now]);
 
-    return {
-        monitors,
-        rosterLoaded,
-        ready,
-        error,
-        setError,
-        strips: alignedStrips,
-        changedAt,
-        agentWarnings: warnings,
-        backups,
-        cue,
-        now,
-        paused,
-        setPaused,
-        pending,
-        reload,
-    };
+    const actions = useMemo<BoardDataActions>(() => ({ setError, setPaused, reload }), [setPaused, reload]);
+
+    const data = useMemo<BoardData>(
+        () => ({
+            monitors,
+            rosterLoaded,
+            ready,
+            error,
+            setError,
+            strips: alignedStrips,
+            changedAt,
+            agentWarnings: warnings,
+            backups,
+            cue,
+            now,
+            paused,
+            setPaused,
+            pending,
+            reload,
+        }),
+        [
+            monitors,
+            rosterLoaded,
+            ready,
+            error,
+            alignedStrips,
+            changedAt,
+            warnings,
+            backups,
+            cue,
+            now,
+            paused,
+            setPaused,
+            pending,
+            reload,
+        ]
+    );
+
+    return { data, actions };
 }
 
 const BoardDataContext = createContext<BoardData | null>(null);
+const BoardDataActionsContext = createContext<BoardDataActions | null>(null);
+/** `Date.now()` on the server when the layout rendered; 0 outside the admin area. */
+const RenderedAtContext = createContext<number>(0);
 
 /**
  * One board data source for the whole admin area: the Monitors and
@@ -457,8 +564,14 @@ export function BoardDataProvider({
     renderedAt: number;
     children: React.ReactNode;
 }) {
-    const data = useBoardDataState(initialMonitors, renderedAt);
-    return <BoardDataContext.Provider value={data}>{children}</BoardDataContext.Provider>;
+    const { data, actions } = useBoardDataState(initialMonitors, renderedAt);
+    return (
+        <RenderedAtContext.Provider value={renderedAt}>
+            <BoardDataActionsContext.Provider value={actions}>
+                <BoardDataContext.Provider value={data}>{children}</BoardDataContext.Provider>
+            </BoardDataActionsContext.Provider>
+        </RenderedAtContext.Provider>
+    );
 }
 
 export function useBoardData(): BoardData {
@@ -467,4 +580,18 @@ export function useBoardData(): BoardData {
         throw new Error("useBoardData() needs a BoardDataProvider above it");
     }
     return data;
+}
+
+/** The stable callbacks: a component that only reloads never re-renders for a heartbeat. */
+export function useBoardDataActions(): BoardDataActions {
+    const actions = useContext(BoardDataActionsContext);
+    if (!actions) {
+        throw new Error("useBoardDataActions() needs a BoardDataProvider above it");
+    }
+    return actions;
+}
+
+/** The server's render time, which seeds every relative-time clock. */
+export function useRenderedAt(): number {
+    return useContext(RenderedAtContext);
 }

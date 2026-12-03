@@ -46,13 +46,23 @@ fn backend_routes() -> Vec<String> {
 
 /// The `@backend path …` matcher's patterns.
 fn caddy_backend_paths() -> Vec<String> {
+    caddy_paths("@backend path ")
+}
+
+/// The `@backend_raw path …` matcher's patterns (streams and transfers that
+/// bypass compression and buffering).
+fn caddy_raw_paths() -> Vec<String> {
+    caddy_paths("@backend_raw path ")
+}
+
+fn caddy_paths(matcher: &str) -> Vec<String> {
     let caddyfile = read(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docker/Caddyfile"));
     let line = caddyfile
         .lines()
         .map(str::trim)
-        .find(|line| line.starts_with("@backend path "))
-        .expect("docker/Caddyfile has an `@backend path …` matcher");
-    line["@backend path ".len()..]
+        .find(|line| line.starts_with(matcher))
+        .unwrap_or_else(|| panic!("docker/Caddyfile has a `{matcher}…` matcher"));
+    line[matcher.len()..]
         .split_whitespace()
         .map(str::to_string)
         .collect()
@@ -60,10 +70,35 @@ fn caddy_backend_paths() -> Vec<String> {
 
 /// Caddy's `path` matcher: a trailing `*` is a prefix, anything else exact.
 fn matches(pattern: &str, path: &str) -> bool {
-    match pattern.strip_suffix('*') {
-        Some(prefix) => path.starts_with(prefix),
-        None => pattern == path,
+    glob(pattern, path)
+}
+
+/// `*` matches any run of characters, including `/` (Caddy's path wildcard).
+fn glob(pattern: &str, path: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let Some(first) = parts.first() else {
+        return pattern == path;
+    };
+    if !path.starts_with(first) {
+        return false;
     }
+    let Some(last) = parts.last() else {
+        return pattern == path;
+    };
+    if parts.len() == 1 {
+        return pattern == path;
+    }
+    if !path.ends_with(last) || path.len() < first.len() + last.len() {
+        return false;
+    }
+    let mut rest = &path[first.len()..path.len() - last.len()];
+    for part in &parts[1..parts.len() - 1] {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    true
 }
 
 #[test]
@@ -103,6 +138,51 @@ fn the_web_app_keeps_its_own_paths() {
         assert!(
             !patterns.iter().any(|pattern| matches(pattern, page)),
             "{page} would go to the backend"
+        );
+    }
+}
+
+#[test]
+fn streaming_transfers_take_the_uncompressed_route() {
+    let raw = caddy_raw_paths();
+    for path in [
+        "/api/v1/events",
+        "/api/backup/v1/runs/run-1/chunks/3",
+        "/api/backup/v1/release/flatline-backup-linux-amd64",
+        "/api/v1/backup-runs/run-1/download",
+        "/api/v1/backup-downloads/ticket-1",
+        "/agent/superboard-linux-amd64",
+    ] {
+        assert!(
+            raw.iter().any(|pattern| matches(pattern, path)),
+            "{path} must stream uncompressed (raw handler)"
+        );
+    }
+
+    // Ordinary API reads and writes stay on the compressing route.
+    for path in [
+        "/api/v1/monitors",
+        "/api/v1/monitors/heartbeat-strips",
+        "/api/status-page/acme",
+        "/healthz",
+    ] {
+        assert!(
+            !raw.iter().any(|pattern| matches(pattern, path)),
+            "{path} should be compressed"
+        );
+    }
+
+    // Every raw pattern is still sent to the backend by `@backend`.
+    let backend = caddy_backend_paths();
+    for pattern in &raw {
+        assert!(
+            backend.iter().any(|outer| {
+                // Compare the raw pattern's literal prefix against the
+                // backend prefix matcher.
+                let literal = pattern.split('*').next().unwrap_or("");
+                matches(outer, literal) || outer == pattern
+            }),
+            "{pattern} would never reach the backend"
         );
     }
 }

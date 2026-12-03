@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -15,7 +16,10 @@ use sqlx::SqlitePool;
 
 use crate::metrics::io_rates::{self, DiskMap, NetMap};
 use crate::metrics::lru::{CACHE_MONITORS, Recency};
-use crate::metrics::{HISTORY_INTERVAL_MS, Metrics, counters, metric_time, validate_metrics};
+use crate::metrics::{
+    HISTORY_INTERVAL_MS, METRICS_MAX_BYTES, Metrics, counters, history, metric_time,
+    validate_metrics,
+};
 
 /// Why a sample was not stored. The push route answers the two kinds
 /// differently: a payload problem is permanent (400, the agent quarantines
@@ -61,13 +65,50 @@ pub(crate) struct DiskSnapshot {
     pub time: i64,
 }
 
+/// The small agent self-report counters the ack checks need, extracted once
+/// per sample so a 64 KB payload is never cloned to compare three numbers.
+#[derive(Clone, Default)]
+pub(crate) struct AgentCounters {
+    pub failed_pushes: Option<u64>,
+    pub samples_dropped: Option<u64>,
+    pub collector_errors: Option<HashMap<String, u64>>,
+}
+
+impl AgentCounters {
+    fn from_metrics(metrics: &Value) -> Self {
+        let agent = metrics.get("agent");
+        let count = |key: &str| {
+            agent
+                .and_then(|agent| agent.get(key))
+                .and_then(Value::as_u64)
+        };
+        let collector_errors = agent
+            .and_then(|agent| agent.get("collectorErrors"))
+            .and_then(Value::as_object)
+            .map(|errors| {
+                errors
+                    .iter()
+                    .filter_map(|(name, value)| Some((name.clone(), value.as_u64()?)))
+                    .collect()
+            });
+        Self {
+            failed_pushes: count("failedPushes"),
+            samples_dropped: count("samplesDropped"),
+            collector_errors,
+        }
+    }
+}
+
 /// Everything the next sample needs from the previous one: the latest
 /// sample itself, the archive clock, and the counter windows for the
 /// derived transforms.
 #[derive(Clone)]
 pub(crate) struct LatestEntry {
     pub time: String,
-    pub metrics: Value,
+    /// Shared, never cloned: samples can be 64 KB and every read path
+    /// (latest API, alerts, mute snapshot) only borrows it.
+    pub metrics: Arc<Value>,
+    pub agent: AgentCounters,
     pub time_ms: Option<i64>,
     pub persisted_at: i64,
     pub persisted_sample_time: Option<i64>,
@@ -128,8 +169,30 @@ impl Metrics {
         payload: &Value,
         live: bool,
     ) -> Result<(), StoreError> {
+        self.store_with_len(monitor_id, time, payload.clone(), live, None)
+            .await
+    }
+
+    /// [`store`](Self::store) with the uncompressed transport body length.
+    ///
+    /// The push route takes `metrics` out of the parsed body and hands over
+    /// ownership, so the ingest pipeline never deep-clones the 15-64 KB
+    /// sample. When the body was at most [`METRICS_MAX_BYTES`], the subtree's
+    /// re-serialization can never be larger, so the 1 Hz path also skips
+    /// building a string just to validate a size it already knows. A sample
+    /// that is archived still encodes once, because the row stores the
+    /// payload.
+    pub async fn store_with_len(
+        &self,
+        monitor_id: i64,
+        time: &str,
+        payload: Value,
+        live: bool,
+        body_len: Option<usize>,
+    ) -> Result<(), StoreError> {
         let _guard = self.ingest_guard(monitor_id).await;
-        self.store_locked(monitor_id, time, payload, live).await
+        self.store_locked(monitor_id, time, payload, live, body_len)
+            .await
     }
 
     /// Store one metrics sample. `Err` says whether the payload was refused
@@ -139,10 +202,21 @@ impl Metrics {
         &self,
         monitor_id: i64,
         time: &str,
-        payload: &Value,
+        payload: Value,
         live: bool,
+        body_len: Option<usize>,
     ) -> Result<(), StoreError> {
-        let encoded = validate_metrics(payload).map_err(StoreError::Invalid)?;
+        if !payload.is_object() {
+            return Err(StoreError::Invalid(
+                "metrics must be a JSON object".to_string(),
+            ));
+        }
+        let known_within_cap = body_len.is_some_and(|len| len <= METRICS_MAX_BYTES);
+        let encoded = if known_within_cap {
+            None
+        } else {
+            Some(validate_metrics(&payload).map_err(StoreError::Invalid)?)
+        };
         let incoming_time = metric_time(time);
         let now = Utc::now().timestamp_millis();
 
@@ -190,14 +264,25 @@ impl Metrics {
         let mut persisted_counters = previous
             .as_ref()
             .and_then(|entry| entry.persisted_counters.clone());
-        let mut row_encoded = encoded.clone();
-        let mut sample_metrics = payload.clone();
+        // `None` until an archived row actually needs the encoding (the
+        // within-cap push path skips it on non-archive samples).
+        let mut row_encoded = encoded;
+        let mut row_readings: Option<history::Readings> = None;
+        // The row is what the agent sent, before any live-only transform
+        // (derived rates, a short-window CPU figure) is applied below.
+        if persist_due && row_encoded.is_none() {
+            row_encoded = Some(validate_metrics(&payload).map_err(StoreError::Invalid)?);
+            row_readings = Some(history::readings_from_metrics(&payload));
+        }
+        // From here the sample is ours: transforms mutate it in place, so a
+        // 1 Hz push costs no deep clone of the payload.
+        let mut sample_metrics = payload;
 
         // Server-side CPU derivation: live/latest uses the short window
         // since the previous push (responsive); the archived row uses the
         // long window since the previous persist (~30s, representative).
         // Anything incomputable keeps the agent values.
-        if let Some(cur) = counters::as_counters(payload.get("cpu"))
+        if let Some(cur) = counters::as_counters(sample_metrics.get("cpu"))
             && let Some(incoming) = incoming_time
         {
             let ordered = previous
@@ -206,22 +291,6 @@ impl Metrics {
                 .is_none_or(|snapshot| incoming >= snapshot.time);
 
             if ordered {
-                if let Some(previous_counters) = previous
-                    .as_ref()
-                    .and_then(|entry| entry.push_counters.as_ref())
-                    && let Some(derived) =
-                        counters::transform_counters(Some(&previous_counters.counters), &cur)
-                {
-                    let mut for_latest = payload.clone();
-                    counters::apply_derived_cpu(&mut for_latest, &derived);
-                    sample_metrics = for_latest;
-                }
-
-                push_counters = Some(CounterSnapshot {
-                    counters: cur.clone(),
-                    time: incoming,
-                });
-
                 if persist_due {
                     if let Some(persisted) = previous
                         .as_ref()
@@ -229,17 +298,32 @@ impl Metrics {
                         && let Some(derived) =
                             counters::transform_counters(Some(&persisted.counters), &cur)
                     {
-                        let mut for_row = payload.clone();
+                        let mut for_row = sample_metrics.clone();
                         counters::apply_derived_cpu(&mut for_row, &derived);
                         if let Ok(reencoded) = validate_metrics(&for_row) {
-                            row_encoded = reencoded;
+                            row_readings = Some(history::readings_from_metrics(&for_row));
+                            row_encoded = Some(reencoded);
                         }
                     }
                     persisted_counters = Some(CounterSnapshot {
-                        counters: cur,
+                        counters: cur.clone(),
                         time: incoming,
                     });
                 }
+
+                if let Some(previous_counters) = previous
+                    .as_ref()
+                    .and_then(|entry| entry.push_counters.as_ref())
+                    && let Some(derived) =
+                        counters::transform_counters(Some(&previous_counters.counters), &cur)
+                {
+                    counters::apply_derived_cpu(&mut sample_metrics, &derived);
+                }
+
+                push_counters = Some(CounterSnapshot {
+                    counters: cur,
+                    time: incoming,
+                });
             }
         }
 
@@ -302,6 +386,12 @@ impl Metrics {
         let mut persisted_sample_time = previous_persisted_sample_time;
         let mut marked_hour = previous.as_ref().and_then(|entry| entry.marked_hour);
         if persist_due {
+            let row_encoded = match row_encoded {
+                Some(encoded) => encoded,
+                None => validate_metrics(&sample_metrics).map_err(StoreError::Invalid)?,
+            };
+            let scalars =
+                row_readings.unwrap_or_else(|| history::readings_from_metrics(&sample_metrics));
             // The hour this raw row belongs to may already have been folded:
             // buffered agents backfill arbitrary ages, so a late row marks its
             // hour dirty and the next rollup run re-folds it from the raw
@@ -315,12 +405,19 @@ impl Metrics {
             let mark = late || marked_hour != Some(row_hour);
 
             let mut tx = self.pool.begin().await?;
-            sqlx::query("INSERT INTO metrics_raw (monitor_id, time, payload) VALUES (?, ?, ?)")
-                .bind(monitor_id)
-                .bind(time)
-                .bind(&row_encoded)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "INSERT INTO metrics_raw (monitor_id, time, payload, cpu, ram, gpu, vram)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(monitor_id)
+            .bind(time)
+            .bind(&row_encoded)
+            .bind(scalars.cpu)
+            .bind(scalars.ram)
+            .bind(scalars.gpu)
+            .bind(scalars.vram)
+            .execute(&mut *tx)
+            .await?;
             if mark {
                 // REPLACE, not IGNORE: the marker gets a fresh id, so a rollup
                 // run that read the old marker before this row landed does not
@@ -367,6 +464,9 @@ impl Metrics {
             .record_cpu_peak(monitor_id, incoming_time.unwrap_or(now), percent)
             .await;
 
+        let agent = AgentCounters::from_metrics(&sample_metrics);
+        let sample_metrics = Arc::new(sample_metrics);
+
         {
             let mut cache = self.latest.lock().unwrap();
             // Another push may have committed a newer latest sample while
@@ -381,7 +481,8 @@ impl Metrics {
                 monitor_id,
                 LatestEntry {
                     time: time.to_string(),
-                    metrics: sample_metrics.clone(),
+                    metrics: Arc::clone(&sample_metrics),
+                    agent: agent.clone(),
                     time_ms: incoming_time,
                     persisted_at,
                     persisted_sample_time,
@@ -396,7 +497,7 @@ impl Metrics {
         }
 
         if self
-            .reset_stale_acks(monitor_id, previous.as_ref(), &sample_metrics)
+            .reset_stale_acks(monitor_id, previous.as_ref(), &agent)
             .await
             .is_err()
             && let Some(entry) = self.latest.lock().unwrap().entries.get_mut(&monitor_id)
@@ -404,13 +505,19 @@ impl Metrics {
             entry.ack_recheck = true;
         }
 
-        self.events.publish(json!({
-            "type": "metrics",
-            "monitorId": monitor_id,
-            "time": time,
-            "metrics": sample_metrics,
-            "cpuPeak10m": peak,
-        }));
+        // No metrics subscriber (the roster-only dashboards): the event is
+        // not built at all, instead of serializing a 64 KB sample per push
+        // into a ring nobody reads.
+        let event_metrics = Arc::clone(&sample_metrics);
+        self.events.publish_metrics_lazy(move || {
+            json!({
+                "type": "metrics",
+                "monitorId": monitor_id,
+                "time": time,
+                "metrics": event_metrics.as_ref(),
+                "cpuPeak10m": peak,
+            })
+        });
 
         Ok(())
     }
@@ -425,27 +532,21 @@ impl Metrics {
         &self,
         monitor_id: i64,
         previous: Option<&LatestEntry>,
-        sample_metrics: &Value,
+        agent: &AgentCounters,
     ) -> sqlx::Result<()> {
         let recheck = previous.is_none_or(|entry| entry.ack_recheck);
-        let previous_agent = previous.and_then(|entry| entry.metrics.get("agent"));
-        let moved_back = |key: &str, reported: u64| {
-            recheck
-                || previous_agent
-                    .and_then(|agent| agent.get(key))
-                    .and_then(Value::as_u64)
-                    .is_none_or(|before| reported < before)
-        };
+        let previous_agent = previous.map(|entry| &entry.agent);
         let mut outcome = Ok(());
 
         // A restarted agent resets its counters. A stale ack would then hide
         // the first `ack` new failures, so drop it whenever the newest sample
         // reports a lower value than the stored one. Buffered older samples
         // never get here (only the latest sample reaches this point).
-        if let Some(reported) = sample_metrics
-            .pointer("/agent/failedPushes")
-            .and_then(Value::as_u64)
-            && moved_back("failedPushes", reported)
+        if let Some(reported) = agent.failed_pushes
+            && (recheck
+                || previous_agent
+                    .and_then(|agent| agent.failed_pushes)
+                    .is_none_or(|before| reported < before))
             && let Err(error) = sqlx::query(
                 "UPDATE monitors SET push_failures_ack = 0 WHERE id = ? AND push_failures_ack > ?",
             )
@@ -457,11 +558,12 @@ impl Metrics {
             outcome = Err(error);
         }
 
-        // The same restart rule for the other two agent-warning counters.
-        if let Some(reported) = sample_metrics
-            .pointer("/agent/samplesDropped")
-            .and_then(Value::as_u64)
-            && moved_back("samplesDropped", reported)
+        // The same restart rule for the other agent-warning counter.
+        if let Some(reported) = agent.samples_dropped
+            && (recheck
+                || previous_agent
+                    .and_then(|agent| agent.samples_dropped)
+                    .is_none_or(|before| reported < before))
             && let Err(error) = sqlx::query(
                 "UPDATE monitors SET samples_dropped_ack = 0 WHERE id = ? AND samples_dropped_ack > ?",
             )
@@ -476,18 +578,14 @@ impl Metrics {
         // Collector errors are a map, so the ack is dropped key by key: keep
         // only the collectors still reporting at least what was acknowledged.
         // Checked only when some collector's count went down or vanished.
-        if let Some(reported) = sample_metrics
-            .pointer("/agent/collectorErrors")
-            .and_then(Value::as_object)
-        {
+        if let Some(reported) = &agent.collector_errors {
             let shrank = recheck
                 || previous_agent
-                    .and_then(|agent| agent.get("collectorErrors"))
-                    .and_then(Value::as_object)
+                    .and_then(|agent| agent.collector_errors.as_ref())
                     .is_none_or(|before| {
-                        before.iter().any(|(name, count)| {
-                            reported.get(name).and_then(Value::as_u64) < count.as_u64().or(Some(0))
-                        })
+                        before
+                            .iter()
+                            .any(|(name, count)| reported.get(name).copied() < Some(*count))
                     });
             if shrank && let Err(error) = self.reset_collector_acks(monitor_id, reported).await {
                 outcome = Err(error);
@@ -503,7 +601,7 @@ impl Metrics {
     async fn reset_collector_acks(
         &self,
         monitor_id: i64,
-        reported: &serde_json::Map<String, Value>,
+        reported: &HashMap<String, u64>,
     ) -> sqlx::Result<()> {
         let stored: Option<String> =
             sqlx::query_scalar("SELECT collector_errors_ack FROM monitors WHERE id = ?")
@@ -523,8 +621,7 @@ impl Metrics {
             .filter(|(name, acked)| {
                 reported
                     .get(name)
-                    .and_then(Value::as_u64)
-                    .is_some_and(|now| now >= acked.as_u64().unwrap_or(0))
+                    .is_some_and(|now| *now >= acked.as_u64().unwrap_or(0))
             })
             .collect();
         if kept.len() != total {
@@ -585,7 +682,8 @@ mod tests {
     fn entry() -> LatestEntry {
         LatestEntry {
             time: String::new(),
-            metrics: json!({}),
+            metrics: Arc::new(json!({})),
+            agent: AgentCounters::default(),
             time_ms: None,
             persisted_at: 0,
             persisted_sample_time: None,

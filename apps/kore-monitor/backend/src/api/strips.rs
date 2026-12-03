@@ -6,9 +6,10 @@
 //! without asking. A bucket is `[worstStatus, beats, failedBeats]`, or
 //! `null` when it holds no heartbeat rows.
 //!
-//! Cost: one bounded range scan per monitor on `(monitor_id, time)`,
-//! aggregated in SQL, run with small bounded concurrency so the 5-connection
-//! pool is never monopolised. Results are cached for a few seconds per
+//! Cost: a handful of bounded range scans per request (monitors are batched
+//! by [`STRIP_BATCH`]) on `(monitor_id, time DESC, id DESC, status)`,
+//! aggregated in SQL, run with small bounded concurrency so the pool is
+//! never monopolised. Results are cached for a few seconds per
 //! (monitor, hours, buckets, current bucket) so dashboards polling together
 //! do not multiply the work; the bucket index in the key means a strip is
 //! never served across a bucket boundary.
@@ -20,7 +21,7 @@ use axum::Json;
 use axum::extract::{Query, State};
 use chrono::DateTime;
 use serde_json::{Map, Value, json};
-use sqlx::SqlitePool;
+use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use crate::AppState;
 use crate::api::ApiError;
@@ -38,7 +39,7 @@ pub const MIN_BUCKET_SECONDS: u32 = 60;
 pub const CACHE_TTL_MS: i64 = 10_000;
 /// Entries kept before the cache is swept.
 pub const CACHE_CAPACITY: usize = 4096;
-/// Monitor queries in flight at once (the pool holds 5 connections).
+/// Batched strip queries in flight at once.
 const CONCURRENCY: usize = 4;
 
 /// `[worstStatus, beats, failedBeats]`.
@@ -176,6 +177,10 @@ impl StripCache {
     }
 }
 
+/// Monitors per batched strip query. One statement aggregates a whole
+/// dashboard page instead of one round trip per monitor.
+pub const STRIP_BATCH: usize = 40;
+
 /// Severity rank used by the SQL aggregate: down > pending > maintenance > up.
 fn status_from_rank(rank: i64) -> i64 {
     match rank {
@@ -186,13 +191,19 @@ fn status_from_rank(rank: i64) -> i64 {
     }
 }
 
-/// One bounded range scan for one monitor.
-async fn compute(
+/// One bounded range scan for a chunk of monitors.
+///
+/// The old implementation ran one statement per monitor; a 200-monitor board
+/// paid 200 queries through a 10-connection pool. Batching by 40 keeps each
+/// statement's `IN` list and result set small while cutting the round trips
+/// to a handful. The aggregate walks `(monitor_id, time DESC, id DESC,
+/// status)`, so it never reads the heartbeat table.
+async fn compute_many(
     pool: &SqlitePool,
-    monitor_id: i64,
+    ids: &[i64],
     window: Window,
     now_ms: i64,
-) -> sqlx::Result<Strip> {
+) -> sqlx::Result<Vec<(i64, Strip)>> {
     let first = window.first_index(now_ms);
     let last = window.last_index(now_ms);
     // Stored times are `YYYY-MM-DD HH:MM:SS[.mmm]`; bounds without a
@@ -203,36 +214,62 @@ async fn compute(
             .format("%Y-%m-%d %H:%M:%S")
             .to_string()
     };
-    let rows: Vec<(Option<i64>, i64, i64, i64)> = sqlx::query_as(
-        "SELECT CAST(strftime('%s', time) AS INTEGER) / ?1 AS bucket,
-                MAX(CASE status WHEN 0 THEN 3 WHEN 2 THEN 2 WHEN 3 THEN 1 ELSE 0 END),
-                COUNT(*),
-                COALESCE(SUM(status = 0), 0)
-         FROM heartbeats
-         WHERE monitor_id = ?2 AND time >= ?3 AND time < ?4
-         GROUP BY bucket",
-    )
-    .bind(window.bucket_seconds)
-    .bind(monitor_id)
-    .bind(fmt(first))
-    .bind(fmt(last + 1))
-    .fetch_all(pool)
-    .await?;
 
-    let mut strip: Strip = vec![None; window.buckets as usize];
-    for (bucket, rank, beats, failed) in rows {
-        let Some(index) = bucket.map(|b| b - first) else {
-            continue;
-        };
-        if let Some(slot) = usize::try_from(index).ok().and_then(|i| strip.get_mut(i)) {
-            *slot = Some([status_from_rank(rank), beats, failed]);
+    let mut out = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(STRIP_BATCH) {
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "SELECT monitor_id,
+                    CAST(strftime('%s', time) AS INTEGER) / ",
+        );
+        query.push_bind(window.bucket_seconds);
+        query.push(
+            " AS bucket,
+                    MAX(CASE status WHEN 0 THEN 3 WHEN 2 THEN 2 WHEN 3 THEN 1 ELSE 0 END),
+                    COUNT(*),
+                    COALESCE(SUM(status = 0), 0)
+             FROM heartbeats
+             WHERE monitor_id IN (",
+        );
+        let mut separated = query.separated(", ");
+        for id in chunk {
+            separated.push_bind(*id);
+        }
+        separated.push_unseparated(")");
+        query.push(" AND time >= ");
+        query.push_bind(fmt(first));
+        query.push(" AND time < ");
+        query.push_bind(fmt(last + 1));
+        query.push(" GROUP BY monitor_id, bucket");
+
+        let rows: Vec<(i64, Option<i64>, i64, i64, i64)> =
+            query.build_query_as().fetch_all(pool).await?;
+
+        let mut strips: HashMap<i64, Strip> = chunk
+            .iter()
+            .map(|id| (*id, vec![None; window.buckets as usize]))
+            .collect();
+        for (monitor_id, bucket, rank, beats, failed) in rows {
+            let Some(strip) = strips.get_mut(&monitor_id) else {
+                continue;
+            };
+            let Some(index) = bucket.map(|b| b - first) else {
+                continue;
+            };
+            if let Some(slot) = usize::try_from(index).ok().and_then(|i| strip.get_mut(i)) {
+                *slot = Some([status_from_rank(rank), beats, failed]);
+            }
+        }
+        for id in chunk {
+            if let Some(strip) = strips.remove(id) {
+                out.push((*id, strip));
+            }
         }
     }
-    Ok(strip)
+    Ok(out)
 }
 
-/// Strips for `ids`, from cache where fresh, else computed with at most
-/// [`CONCURRENCY`] queries in flight.
+/// Strips for `ids`, from cache where fresh, else computed in batched
+/// queries with at most [`CONCURRENCY`] statements in flight.
 async fn strips_for(
     state: &AppState,
     ids: &[i64],
@@ -256,18 +293,22 @@ async fn strips_for(
         }
     }
 
-    let mut lanes: Vec<Vec<i64>> = vec![Vec::new(); CONCURRENCY.min(missing.len())];
-    let lane_count = lanes.len();
-    for (n, id) in missing.into_iter().enumerate() {
-        lanes[n % lane_count].push(id);
+    let chunks: Vec<Vec<i64>> = missing
+        .chunks(STRIP_BATCH)
+        .map(|chunk| chunk.to_vec())
+        .collect();
+    let lane_count = CONCURRENCY.min(chunks.len());
+    let mut lanes: Vec<Vec<Vec<i64>>> = vec![Vec::new(); lane_count];
+    for (n, chunk) in chunks.into_iter().enumerate() {
+        lanes[n % lane_count].push(chunk);
     }
     let mut tasks = tokio::task::JoinSet::new();
     for lane in lanes {
         let pool = state.pool.clone();
         tasks.spawn(async move {
             let mut done = Vec::with_capacity(lane.len());
-            for id in lane {
-                done.push((id, compute(&pool, id, window, now_ms).await?));
+            for chunk in lane {
+                done.extend(compute_many(&pool, &chunk, window, now_ms).await?);
             }
             Ok::<_, sqlx::Error>(done)
         });

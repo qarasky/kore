@@ -643,7 +643,9 @@ async fn metrics_sse_event_carries_the_sample_and_peak() {
     let h = harness().await;
     let (id, token) = create_push_monitor(&h, json!({})).await;
 
-    let mut receiver = h.state.events.subscribe();
+    // Metrics samples travel on their own ring; control events (the
+    // heartbeat this push also records) are not interleaved here.
+    let mut receiver = h.state.events.subscribe_metrics();
     push(
         &h,
         &token,
@@ -652,17 +654,147 @@ async fn metrics_sse_event_carries_the_sample_and_peak() {
     )
     .await;
 
-    // The first telemetry push also records a heartbeat, so drain until the
-    // metrics event arrives.
-    let mut event = receiver.try_recv().expect("events must publish").json();
-    while event["type"] != "metrics" {
-        event = receiver
-            .try_recv()
-            .expect("a metrics event must publish")
-            .json();
-    }
+    let event = receiver
+        .try_recv()
+        .expect("a metrics event must publish")
+        .json();
+    assert_eq!(event["type"], "metrics");
     assert_eq!(event["monitorId"], id);
     assert_eq!(event["metrics"]["cpu"]["percent"], 77.0);
     assert_eq!(event["cpuPeak10m"]["percent"], 77.0);
     assert!(event["time"].is_string());
+}
+
+/// Gzip a JSON value the way a push sender may.
+fn gzip_body(value: &Value) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(value.to_string().as_bytes()).unwrap();
+    encoder.finish().unwrap()
+}
+
+async fn raw_post(
+    h: &common::Harness,
+    uri: &str,
+    encoding: &str,
+    body: Vec<u8>,
+) -> (axum::http::StatusCode, Value) {
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let request = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header("content-encoding", encoding)
+        .body(Body::from(body))
+        .unwrap();
+    let response = h.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn a_gzip_body_is_ingested_like_json() {
+    let h = harness().await;
+    let (id, token) = create_push_monitor(&h, json!({})).await;
+
+    let body = gzip_body(&json!({
+        "metrics": { "cpu": { "percent": 33.0 }, "mem": { "percent": 44.0 } }
+    }));
+    let (status, answer) = raw_post(&h, &format!("/api/push/{token}"), "gzip", body).await;
+    assert_eq!(status, 200, "gzip push failed: {answer}");
+    assert_eq!(answer["ok"], true);
+    assert_eq!(heartbeat_count(&h.pool, id).await, 1);
+    assert_eq!(raw_count(&h.pool, id).await, 1);
+
+    let (status, body) = get_json(
+        &h.app,
+        &format!("/api/v1/monitors/{id}/metrics/latest"),
+        &h.token,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["metrics"]["cpu"]["percent"], 33.0);
+    assert_eq!(body["metrics"]["mem"]["percent"], 44.0);
+}
+
+#[tokio::test]
+async fn a_gzip_bomb_is_rejected_before_anything_is_stored() {
+    let h = harness().await;
+    let (id, token) = create_push_monitor(&h, json!({})).await;
+
+    // Compresses to a few hundred bytes but expands past the 256 KB
+    // transport cap.
+    let body = gzip_body(&json!({ "metrics": { "blob": "x".repeat(300 * 1024) } }));
+    let (status, answer) = raw_post(&h, &format!("/api/push/{token}"), "gzip", body).await;
+    assert_eq!(status, 413, "unexpected answer: {answer}");
+    assert_eq!(raw_count(&h.pool, id).await, 0);
+    assert_eq!(heartbeat_count(&h.pool, id).await, 0);
+}
+
+#[tokio::test]
+async fn scalar_columns_are_written_and_legacy_rows_still_summarize() {
+    let h = harness().await;
+    let (id, token) = create_push_monitor(&h, json!({})).await;
+
+    push(
+        &h,
+        &token,
+        "",
+        Some(json!({
+            "metrics": {
+                "cpu": { "percent": 12.5 },
+                "mem": { "percent": 34.0 },
+                "gpu": { "available": true, "gpus": [ { "util": 50.0, "memUsed": 25, "memTotal": 100 } ] }
+            }
+        })),
+    )
+    .await;
+
+    let (cpu, ram, gpu, vram): (Option<f64>, Option<f64>, Option<f64>, Option<f64>) =
+        sqlx::query_as("SELECT cpu, ram, gpu, vram FROM metrics_raw WHERE monitor_id = ?")
+            .bind(id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(cpu, Some(12.5));
+    assert_eq!(ram, Some(34.0));
+    assert_eq!(gpu, Some(50.0));
+    assert_eq!(vram, Some(25.0));
+
+    // A row written before migration 20 has NULL columns; the summary must
+    // read its payload instead.
+    let now = chrono::Utc::now().timestamp_millis();
+    let legacy_time = flatline_backend::metrics::sql_time_millis(now - 600_000);
+    sqlx::query("INSERT INTO metrics_raw (monitor_id, time, payload) VALUES (?, ?, ?)")
+        .bind(id)
+        .bind(&legacy_time)
+        .bind(json!({ "cpu": { "percent": 90.0 }, "mem": { "percent": 80.0 } }).to_string())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+    let (status, body) = get_json(
+        &h.app,
+        &format!("/api/v1/monitors/{id}/metrics/summary?hours=1"),
+        &h.token,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["samples"], 2);
+    assert_eq!(body["stats"]["cpu"]["min"], 12.5);
+    assert_eq!(
+        body["stats"]["cpu"]["max"], 90.0,
+        "legacy row read from JSON"
+    );
+    assert_eq!(body["stats"]["ram"]["max"], 80.0);
 }

@@ -1,10 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import { ArrowLeft, Monitor } from "lucide-react";
 import { Alert, Button, Dialog, DialogBody, DialogContent, EmptyState } from "@qarasky/kore-ui";
 import { ApiError } from "@/lib/api";
-import type { BackupAgentSummary, MonitorLinks, MonitorSummary, ResolvedMonitorLink } from "@/lib/monitor-types";
+import type { BackupAgentSummary, LiveEvent, MonitorLinks, MonitorSummary } from "@/lib/monitor-types";
 import {
     clearAgentWarnings,
     fetchAllBackupAgents,
@@ -14,19 +15,28 @@ import {
     muteMonitor,
     unmuteMonitor,
 } from "@/lib/monitors-api";
+import { EventBatcher } from "@/lib/live-batch";
 import { subscribeLive } from "@/lib/live-hub";
 import { FleetCard, type FleetServer } from "./fleet-card";
-import { RenameDialog, ServerMenu, type MenuAnchor, type MenuItem } from "./server-menu";
-import { WebsiteLinkDialog } from "./website-links";
+import { ServerMenu, type MenuAnchor, type MenuItem } from "./server-menu";
 import { agentWarningCounts, isPeakFresh, isSampleStale, matchGroups } from "@/lib/fleet-presentation";
 import { groupBackupsByMonitor } from "@/lib/backup-card";
 import { cardMute, coveredIds } from "@/lib/mute";
 import { serialRefresh } from "@/lib/serial-refresh";
 import { fleetPageSize } from "@/lib/fleet-layout";
-import { LoadHistory } from "@/components/fleet/load-history";
 import { api } from "@/lib/api";
-import { KioskSignIn } from "./kiosk-sign-in";
-import { KioskBoard } from "./kiosk-board";
+
+// Secondary views and dialogs load on first use: a desk board that never opens
+// the history or a menu must not download the charts, the kiosk or the forms.
+const LoadHistory = dynamic(() => import("@/components/fleet/load-history").then((m) => m.LoadHistory), {
+    ssr: false,
+});
+// The wall is a secondary view: its chunk loads only for the kiosk layout,
+// not for the desk board's own route.
+const KioskBoard = dynamic(() => import("./kiosk-board").then((m) => m.KioskBoard), { ssr: false });
+const KioskSignIn = dynamic(() => import("./kiosk-sign-in").then((m) => m.KioskSignIn), { ssr: false });
+const RenameDialog = dynamic(() => import("./rename-dialog").then((m) => m.RenameDialog), { ssr: false });
+const WebsiteLinkDialog = dynamic(() => import("./website-links").then((m) => m.WebsiteLinkDialog), { ssr: false });
 
 /** Minimum card footprint used to work out how many fit on the wall. */
 const MIN_CARD_W = 340;
@@ -42,6 +52,13 @@ const FRESHNESS_TICK_MS = 5_000;
 
 /** How long the board stays paused after someone touches it. */
 const IDLE_RESUME_MS = 30_000;
+
+/**
+ * Live events are queued and applied once per this window. Agents push one
+ * metrics sample per server per second; one render per event would repaint
+ * the whole wall for every host.
+ */
+const SUPERBOARD_BATCH_MS = 500;
 
 /**
  * Parse an integer query parameter, clamped to a range.
@@ -363,88 +380,125 @@ function Superboard({
         // wakes up foregrounded must never flash "no servers" because the
         // first fetch was cancelled by a visibility change. The interval,
         // however, skips hidden ticks — no point polling a board nobody sees.
+        //
+        // Live events are queued and applied in one render per window: a
+        // metrics sample arrives every second per server, and re-rendering the
+        // wall per event makes the batch the board's hottest path.
+        const flush = (events: LiveEvent[]) => {
+            if (!alive) {
+                return;
+            }
+            const metricsById = new Map<number, Extract<LiveEvent, { type: "metrics" }>>();
+            const patches = new Map<number, Partial<MonitorSummary>>();
+            for (const event of events) {
+                if (event.type === "heartbeat") {
+                    const monitor = roster.get(event.monitorId);
+                    if (monitor) {
+                        roster.set(event.monitorId, { ...monitor, ...event.patch });
+                    }
+                    patches.set(event.monitorId, { ...patches.get(event.monitorId), ...event.patch });
+                } else if (event.type === "metrics") {
+                    const current = roster.get(event.monitorId);
+                    if (scopeIds && !(current && current.parent != null && scopeIds.has(current.parent))) {
+                        continue;
+                    }
+                    metricsById.set(event.monitorId, event);
+                }
+            }
+            if (kiosk && patches.size) {
+                setRoster((list) =>
+                    list.map((monitor) => {
+                        const patch = patches.get(monitor.id);
+                        return patch ? { ...monitor, ...patch } : monitor;
+                    })
+                );
+            }
+            setServers((previous) => {
+                // A metrics event for a host the board has never seen adds its
+                // card; everything else patches cards in place.
+                const present = new Set(previous.map((server) => server.monitor.id));
+                const additions: FleetServer[] = [];
+                for (const [id, event] of metricsById) {
+                    const monitor = roster.get(id);
+                    if (!present.has(id) && monitor?.active && monitor.type !== "group") {
+                        additions.push({
+                            monitor,
+                            time: event.time,
+                            metrics: event.metrics,
+                            cpuPeak10m: event.cpuPeak10m,
+                            links: [],
+                        });
+                    }
+                }
+                const base = additions.length ? [...previous, ...additions] : previous;
+                let changed = additions.length > 0;
+                const updated = base.map((server) => {
+                    let next = server;
+                    const metrics = metricsById.get(server.monitor.id);
+                    if (metrics) {
+                        next = {
+                            ...next,
+                            time: metrics.time,
+                            metrics: metrics.metrics,
+                            cpuPeak10m: metrics.cpuPeak10m,
+                        };
+                    }
+                    const own = patches.get(server.monitor.id);
+                    if (own) {
+                        next = { ...next, monitor: { ...next.monitor, ...own } };
+                    }
+                    // A linked website's heartbeat updates its chip on every
+                    // server that hosts it, without refetching the links.
+                    if (next.links?.length) {
+                        let linksChanged = false;
+                        const links = next.links.map((link) => {
+                            const patch = patches.get(link.id);
+                            if (!patch) {
+                                return link;
+                            }
+                            linksChanged = true;
+                            return {
+                                ...link,
+                                status: patch.status ?? link.status,
+                                ping: patch.ping ?? link.ping,
+                                lastCheck: patch.lastCheck ?? link.lastCheck,
+                            };
+                        });
+                        if (linksChanged) {
+                            next = { ...next, links };
+                        }
+                    }
+                    if (next !== server) {
+                        changed = true;
+                    }
+                    return next;
+                });
+                if (!changed) {
+                    return previous;
+                }
+                return additions.length ? updated.sort(order) : updated;
+            });
+            setError(null);
+            setLiveLostAt(null);
+        };
+
+        const batcher = new EventBatcher<LiveEvent>(SUPERBOARD_BATCH_MS, flush);
+        const onVisibility = () => {
+            if (document.hidden) {
+                batcher.pause();
+            } else {
+                batcher.resume();
+            }
+        };
+        document.addEventListener("visibilitychange", onVisibility);
+        if (document.hidden) {
+            batcher.pause();
+        }
+
         const stop = subscribeLive({
             snapshot: load,
             backups: () => void loadBackups(),
-            event: (event) => {
-                if (!alive) {
-                    return;
-                }
-                const monitor = roster.get(event.monitorId);
-                if (event.type === "heartbeat" && monitor) {
-                    const patched = { ...monitor, ...event.patch };
-                    roster.set(event.monitorId, patched);
-                    if (kiosk) {
-                        setRoster((list) => list.map((m) => (m.id === event.monitorId ? patched : m)));
-                    }
-                }
-                if (event.type === "metrics") {
-                    const current = roster.get(event.monitorId);
-                    if (scopeIds && !(current && current.parent != null && scopeIds.has(current.parent))) {
-                        return;
-                    }
-                }
-                setServers((previous) => {
-                    // Keep the array (and every untouched card) identical
-                    // when the event concerns nothing on the board, so the
-                    // board does not re-render for unrelated monitors.
-                    if (
-                        event.type === "metrics" &&
-                        !previous.some((s) => s.monitor.id === event.monitorId) &&
-                        monitor?.active &&
-                        monitor.type !== "group"
-                    ) {
-                        return [
-                            ...previous,
-                            {
-                                monitor,
-                                time: event.time,
-                                metrics: event.metrics,
-                                cpuPeak10m: event.cpuPeak10m,
-                                links: [],
-                            },
-                        ].sort(order);
-                    }
-                    let changed = false;
-                    const updated = previous.map((server) => {
-                        let next = server;
-                        if (server.monitor.id === event.monitorId) {
-                            next =
-                                event.type === "metrics"
-                                    ? {
-                                          ...server,
-                                          time: event.time,
-                                          metrics: event.metrics,
-                                          cpuPeak10m: event.cpuPeak10m,
-                                      }
-                                    : { ...server, monitor: { ...server.monitor, ...event.patch } };
-                        }
-                        // A linked website's heartbeat updates its chip on every
-                        // server that hosts it, without refetching the links.
-                        if (event.type === "heartbeat" && next.links?.some((link) => link.id === event.monitorId)) {
-                            const patch = event.patch;
-                            const links: ResolvedMonitorLink[] = next.links.map((link) =>
-                                link.id === event.monitorId
-                                    ? {
-                                          ...link,
-                                          status: patch.status ?? link.status,
-                                          ping: patch.ping ?? link.ping,
-                                          lastCheck: patch.lastCheck ?? link.lastCheck,
-                                      }
-                                    : link
-                            );
-                            next = { ...next, links };
-                        }
-                        if (next !== server) {
-                            changed = true;
-                        }
-                        return next;
-                    });
-                    return changed ? updated : previous;
-                });
-                setError(null);
-                setLiveLostAt(null);
-            },
+            event: (event) => batcher.push(event),
             error: (error) => {
                 if (!alive) {
                     return;
@@ -460,6 +514,8 @@ function Superboard({
         });
         return () => {
             alive = false;
+            document.removeEventListener("visibilitychange", onVisibility);
+            batcher.dispose();
             backupsLoader.abort();
             stop();
         };
@@ -480,24 +536,28 @@ function Superboard({
             return;
         }
 
-        const measure = () => {
-            const cols = Math.max(1, Math.floor((el.clientWidth + GAP) / (MIN_CARD_W + GAP)));
-            // Content-sized cards can be taller with GPUs or long names.
-            // Measure them rather than packing rows against an assumed height.
-            const cardHeight = Math.max(
-                MIN_CARD_H,
-                ...Array.from(el.children).map((card) => card.getBoundingClientRect().height)
-            );
-            const rows = Math.max(1, Math.floor((el.clientHeight + GAP) / (cardHeight + GAP)));
+        // Measure from the observer's entry: `getBoundingClientRect()` on every
+        // card forced a layout pass each time the grid resized.
+        const measure = (entry?: ResizeObserverEntry) => {
+            const width = entry?.contentRect.width ?? el.clientWidth;
+            const height = entry?.contentRect.height ?? el.clientHeight;
+            const cols = Math.max(1, Math.floor((width + GAP) / (MIN_CARD_W + GAP)));
+            const rows = Math.max(1, Math.floor((height + GAP) / (MIN_CARD_H + GAP)));
             setLayout((prev) => (prev.cols === cols && prev.rows === rows ? prev : { cols, rows }));
         };
 
         measure();
-        const observer = new ResizeObserver(measure);
+        const observer = new ResizeObserver((entries) => {
+            const entry = entries.find((candidate) => candidate.target === el);
+            if (entry) {
+                measure(entry);
+            }
+        });
         observer.observe(el);
-        Array.from(el.children).forEach((card) => observer.observe(card));
         return () => observer.disconnect();
-    }, [servers.length]);
+        // Re-observed when the page changes: a different page holds cards of a
+        // different height, and the grid itself may not resize.
+    }, [servers.length, page]);
 
     // A tall GPU card must not force eight hosts onto rotating single rows.
     // Pack at least ten per page; CSS uses additional rows/scrolling as needed.

@@ -30,9 +30,14 @@ type fakeS3 struct {
 	getErr             map[string]error
 	contentLengthDelta int64
 	getETagSuffix      string
+	getDelay           func(key string) time.Duration
 	stall              bool
 	started            chan struct{}
 	listCalls          int
+
+	mu        sync.Mutex
+	active    int
+	maxActive int
 }
 
 func (f *fakeS3) ListObjectsV2(ctx context.Context, input *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
@@ -82,6 +87,20 @@ func (f *fakeS3) PutObject(ctx context.Context, input *s3.PutObjectInput, optFns
 
 func (f *fakeS3) GetObject(ctx context.Context, input *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
 	key := aws.ToString(input.Key)
+	f.mu.Lock()
+	f.active++
+	if f.active > f.maxActive {
+		f.maxActive = f.active
+	}
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		f.active--
+		f.mu.Unlock()
+	}()
+	if f.getDelay != nil {
+		time.Sleep(f.getDelay(key))
+	}
 	if err := f.getErr[key]; err != nil {
 		return nil, err
 	}
@@ -189,6 +208,49 @@ func TestBucketPaginationAndExactKeys(t *testing.T) {
 		}
 		if file.ContentType != object.contentType {
 			t.Fatalf("content type for key %q = %q", object.key, file.ContentType)
+		}
+	}
+}
+
+// Concurrent GETs keep deterministic listing order even when later keys finish first.
+func TestBucketExportIsConcurrentAndKeepsListingOrder(t *testing.T) {
+	const count = 16
+	objects := make([]fakeObject, 0, count)
+	for index := 0; index < count; index++ {
+		key := fmt.Sprintf("key-%03d", index)
+		objects = append(objects, fakeObject{
+			key: key, body: []byte("body-" + key), contentType: "text/plain",
+		})
+	}
+	fake := &fakeS3{
+		objects:  objects,
+		pageSize: 5,
+		getDelay: func(key string) time.Duration {
+			var index int
+			_, _ = fmt.Sscanf(key, "key-%d", &index)
+			return time.Duration(count-index) * time.Millisecond
+		},
+	}
+	spool, err := NewSpool(t.TempDir(), 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := newExportState(Config{Name: "acme"}, "run-1", nowUTC())
+	source := S3Source{Endpoint: "http://127.0.0.1:3900", Region: "garage", Bucket: "media"}
+
+	if err := exportBucketInto(context.Background(), source, spool, state, fake); err != nil {
+		t.Fatal(err)
+	}
+	if fake.maxActive < 2 || fake.maxActive > s3ExportWorkers {
+		t.Fatalf("maxActive = %d, want in [2, %d]", fake.maxActive, s3ExportWorkers)
+	}
+	if len(state.files) != len(objects) {
+		t.Fatalf("files = %d, want %d", len(state.files), len(objects))
+	}
+	for index, file := range state.files {
+		wantPath := fmt.Sprintf("objects/%06d", index+1)
+		if file.Path != wantPath || file.Key != objects[index].key {
+			t.Fatalf("file %d = %s/%s, want %s/%s", index, file.Path, file.Key, wantPath, objects[index].key)
 		}
 	}
 }

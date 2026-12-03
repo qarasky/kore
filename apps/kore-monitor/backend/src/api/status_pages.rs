@@ -67,12 +67,47 @@ pub async fn resolve_host(
     .into_response()
 }
 
-/// Cached page payloads (`page`, `heartbeat`, `incident-history`).
-static PAGE_CACHE: LazyLock<ResponseCache<Value>> =
+/// Cached page payloads (`page`, `heartbeat`, `incident-history`),
+/// pre-serialized: a hit copies `Bytes`, no `Value` clone and no
+/// re-serialization on every status-page poll.
+static PAGE_CACHE: LazyLock<ResponseCache<Bytes>> =
     LazyLock::new(|| ResponseCache::new(PUBLIC_TTL, 1024));
 /// Cached aggregate badge flags: (has_up, has_down, has_maintenance).
 static BADGE_CACHE: LazyLock<ResponseCache<(bool, bool, bool)>> =
     LazyLock::new(|| ResponseCache::new(PUBLIC_TTL, 1024));
+
+/// How the public may cache a page response: a published, unprotected page
+/// is public and short-lived. An unpublished preview or a password-protected
+/// page must never land in a shared cache (the operator token or the unlock
+/// cookie is what makes the response valid).
+fn cache_control(page: &Page) -> &'static str {
+    if page.published == 0
+        || page
+            .password
+            .as_deref()
+            .is_some_and(|password| !password.is_empty())
+    {
+        "private, no-store"
+    } else {
+        "public, max-age=10"
+    }
+}
+
+/// Serialize a cacheable payload once.
+fn json_bytes(value: &Value) -> Bytes {
+    Bytes::from(serde_json::to_vec(value).unwrap_or_else(|_| b"{\"ok\":false}".to_vec()))
+}
+
+fn json_response(bytes: Bytes, cache_control: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, cache_control),
+        ],
+        bytes,
+    )
+        .into_response()
+}
 
 fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "Status Page Not Found").into_response()
@@ -147,10 +182,13 @@ pub async fn page(
     };
     let key = public_cache::key(&state, &format!("page|{}", page.id));
     match PAGE_CACHE
-        .get_or_try(key, || status_pages::page_data(&state.pool, &page))
+        .get_or_try(key, || async {
+            let data = status_pages::page_data(&state.pool, &page).await?;
+            Ok::<Bytes, sqlx::Error>(json_bytes(&data))
+        })
         .await
     {
-        Ok(data) => Json(data).into_response(),
+        Ok(bytes) => json_response(bytes, cache_control(&page)),
         Err(error) => server_error(error),
     }
 }
@@ -167,12 +205,13 @@ pub async fn heartbeat(
     };
     let key = public_cache::key(&state, &format!("heartbeat|{}", page.id));
     match PAGE_CACHE
-        .get_or_try(key, || {
-            status_pages::heartbeat_data(&state.pool, &state.engine, &page)
+        .get_or_try(key, || async {
+            let data = status_pages::heartbeat_data(&state.pool, &state.engine, &page).await?;
+            Ok::<Bytes, sqlx::Error>(json_bytes(&data))
         })
         .await
     {
-        Ok(data) => Json(data).into_response(),
+        Ok(bytes) => json_response(bytes, cache_control(&page)),
         Err(error) => server_error(error),
     }
 }
@@ -194,12 +233,13 @@ pub async fn incident_history(
         &format!("incidents|{}|{}", page.id, cursor.unwrap_or("")),
     );
     match PAGE_CACHE
-        .get_or_try(key, || {
-            status_pages::incident_history(&state.pool, page.id, cursor)
+        .get_or_try(key, || async {
+            let data = status_pages::incident_history(&state.pool, page.id, cursor).await?;
+            Ok::<Bytes, sqlx::Error>(json_bytes(&data))
         })
         .await
     {
-        Ok(data) => Json(data).into_response(),
+        Ok(bytes) => json_response(bytes, cache_control(&page)),
         Err(error) => server_error(error),
     }
 }
@@ -211,17 +251,19 @@ pub async fn manifest(
     headers: HeaderMap,
 ) -> Response {
     match require_unlocked(&state, &headers, &slug).await {
-        Ok(page) => Json(json!({
-            "name": page.title,
-            "start_url": format!("/status/{}", page.slug),
-            "display": "standalone",
-            "icons": [{
-                "src": page.icon.clone().filter(|icon| !icon.is_empty()).unwrap_or_else(|| "/icon.svg".to_string()),
-                "sizes": "128x128",
-                "type": "image/png",
-            }],
-        }))
-        .into_response(),
+        Ok(page) => {
+            let body = json!({
+                "name": page.title,
+                "start_url": format!("/status/{}", page.slug),
+                "display": "standalone",
+                "icons": [{
+                    "src": page.icon.clone().filter(|icon| !icon.is_empty()).unwrap_or_else(|| "/icon.svg".to_string()),
+                    "sizes": "128x128",
+                    "type": "image/png",
+                }],
+            });
+            json_response(json_bytes(&body), cache_control(&page))
+        }
         Err(response) => response,
     }
 }
@@ -305,7 +347,11 @@ pub async fn badge(
         label_color: "",
         style,
     });
-    crate::api::badges::svg_response(svg)
+    let mut response = crate::api::badges::svg_response(svg);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, cache_control(&page).parse().unwrap());
+    response
 }
 
 /// POST /api/v1/status-pages/unlock/{slug}

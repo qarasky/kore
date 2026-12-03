@@ -1,6 +1,7 @@
 package main
 
 import (
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,15 +12,39 @@ import (
 	"testing"
 )
 
+// readPushBody decodes a push body, transparently gunzipping it when the
+// agent compressed it. Errors are reported with t.Errorf (handlers run on
+// another goroutine, where Fatalf is not allowed) and yield an empty body.
+func readPushBody(t *testing.T, r *http.Request) []byte {
+	t.Helper()
+	var reader io.Reader = r.Body
+	if r.Header.Get("Content-Encoding") == "gzip" {
+		gz, err := gzip.NewReader(r.Body)
+		if err != nil {
+			t.Errorf("gzip reader: %v", err)
+			return nil
+		}
+		defer gz.Close()
+		reader = gz
+	}
+	body, err := io.ReadAll(reader)
+	if err != nil {
+		t.Errorf("read push body: %v", err)
+		return nil
+	}
+	return body
+}
+
 // roundTrip captures what the agent actually sends.
 func TestPushSendsMetricsBody(t *testing.T) {
 	var gotPath string
 	var gotBody map[string]any
+	var gotEncoding string
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
-		body, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(body, &gotBody)
+		gotEncoding = r.Header.Get("Content-Encoding")
+		_ = json.Unmarshal(readPushBody(t, r), &gotBody)
 		w.Write([]byte(`{"ok":true}`))
 	}))
 	defer server.Close()
@@ -35,6 +60,9 @@ func TestPushSendsMetricsBody(t *testing.T) {
 	if gotPath != "/api/push/tok123" {
 		t.Fatalf("path = %q", gotPath)
 	}
+	if gotEncoding != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", gotEncoding)
+	}
 	metrics, ok := gotBody["metrics"].(map[string]any)
 	if !ok {
 		t.Fatalf("no metrics object in body: %v", gotBody)
@@ -44,6 +72,13 @@ func TestPushSendsMetricsBody(t *testing.T) {
 	}
 	if gotBody["status"] != "up" {
 		t.Fatalf("status = %v", gotBody["status"])
+	}
+	// Push a second sample on the same client to verify gzip.Writer/buffer reuse.
+	if err := client.push(&Payload{V: 2}); err != nil {
+		t.Fatalf("second push: %v", err)
+	}
+	if gotEncoding != "gzip" || gotBody["metrics"].(map[string]any)["v"] != float64(2) {
+		t.Fatalf("reused gzip push decoded as %v (%q)", gotBody, gotEncoding)
 	}
 }
 

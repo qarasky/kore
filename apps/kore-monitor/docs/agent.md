@@ -184,12 +184,22 @@ Failure policy is consistent:
 Disk I/O is parsed from `/proc/diskstats` directly (honouring `HOST_PROC`), with
 gopsutil's semantics (lines with fewer than 14 fields ignored, all-zero devices
 omitted, 512-byte sectors) but without its per-device serial and label lookups.
-SMART uses `-n standby`: a sleeping disk is not spun up, and keeps its previous
-reading.
+`/proc/meminfo` and `/proc/net/dev` are parsed directly the same way, reading
+only the fields the payload sends (`MemTotal`/`MemAvailable`, RX/TX bytes);
+gopsutil remains the fallback elsewhere (non-Linux hosts, a kernel without
+`MemAvailable`). SMART uses `-n standby`: a sleeping disk is not spun up, and
+keeps its previous reading.
 
 The Docker pass is bounded to 20s with four workers, tries `DOCKER_HOST` (unix
 only), `/var/run/docker.sock` and rootless socket paths in order, then falls
-back to `docker ps`; the agent only reads, never manipulating containers.
+back to `docker ps`; the agent only reads, never manipulating containers. The
+socket that answered last is remembered and tried first, a switch is logged
+once rather than every pass, and a host with no reachable daemon stops polling
+for five minutes after three consecutive failures instead of globbing
+`/run/user/*/docker.sock` every 10s. Per-container inspect metadata (start
+time, ports, health) is cached and re-read only when the list reports a state
+or health change, a restart, or every five minutes; uptime keeps counting from
+the cached start time, so caching never makes it stale.
 
 `superboard/mockagent` fabricates a demo fleet (healthy, hot, neglected,
 security-pending, GPU, blind-Docker, quiet, many-core) through the public API for
@@ -199,9 +209,13 @@ local UI work; a development tool, not part of a deployment.
 
 A live push is an HTTPS `POST` to `<origin>/api/push/<token>` (with
 `?telemetry=1` once a sample interval is set) whose body is
-`{"status":"up","msg":"OK","metrics":{…}}`. Unknown fields are ignored
-server-side; the envelope's `v` (currently `1`) is bumped only when a field
-changes shape.
+`{"status":"up","msg":"OK","metrics":{…}}`. The body is gzip-compressed on
+every push (`Content-Encoding: gzip`; the agent's encoder and buffer are
+reused, and `BestSpeed` keeps the 1 Hz cost low): a host sample compresses to
+roughly a third of its JSON size, which matters on metered links and small VPS
+uplinks. The JSON inside is unchanged; the backend decodes gzip on
+`/api/push/{token}`. Unknown fields are ignored server-side; the envelope's
+`v` (currently `1`) is bumped only when a field changes shape.
 
 ```json
 {
@@ -248,7 +262,7 @@ changes shape.
   },
   "updates": { "total": 41, "security": 6, "rebootRequired": true },
   "agent": {
-    "version": "1.8.3",
+    "version": "1.8.4",
     "uptime": 86400,
     "samplesDropped": 4,
     "failedPushes": 3,
@@ -442,7 +456,7 @@ by the fleet.
 
 | Command                                                                                        | Purpose                                                                                                                                                       |
 | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `superboard version`                                                                           | Print the version (e.g. `superboard 1.8.3`). Release builds stamp it via `-ldflags`.                                                                          |
+| `superboard version`                                                                           | Print the version (e.g. `superboard 1.8.4`). Release builds stamp it via `-ldflags`.                                                                          |
 | `superboard check [--verbose]`                                                                 | Collect and push **once**, print the outcome, exit 0 on accept. `--verbose` prints the full payload. A fast diagnostic (1s CPU window), never a load average. |
 | `superboard install --server URL --token TOKEN [--interval SECS] [--insecure] [--config PATH]` | Write config, install the service, and start it. Must run as root; refuses to double-install.                                                                 |
 | `superboard uninstall [--config PATH]`                                                         | Stop and remove everything install created: service (or cron entry), buffer directory, and config. Must run as root.                                          |

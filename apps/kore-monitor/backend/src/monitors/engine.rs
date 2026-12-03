@@ -49,6 +49,15 @@ const PUSH_HOLD_MAX: Duration = Duration::from_secs(30);
 /// Cap on the grace period after an outage, whatever the monitor's retry
 /// settings add up to.
 const PUSH_GRACE_MAX: Duration = Duration::from_secs(600);
+/// Floor on the grace period after an outage in production: an agent waking
+/// from backoff through a reconnecting tunnel needs more than one bare 60 s
+/// interval even when `maxretries` is 0.
+const PUSH_GRACE_MIN: Duration = Duration::from_secs(120);
+/// Connect timeout for HTTP checks: a dropped SYN or dead IPv6 route fails
+/// here instead of stalling for the whole 48 s request timeout.
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pause before the one fast retry on a transient HTTP transport failure.
+const HTTP_RETRY_PAUSE: Duration = Duration::from_secs(1);
 /// Failure messages are cut here (they end up in Telegram).
 const MAX_ERROR_CHARS: usize = 300;
 
@@ -248,10 +257,17 @@ impl BeatAge {
     }
 }
 
+/// Jitter buffer added to a push monitor's interval: 1 s for short intervals
+/// (and tests), 5 s for 30 s+ monitors to absorb tunnel/TLS hiccups.
+fn push_jitter_ms(interval_ms: i64) -> i64 {
+    if interval_ms >= 30_000 { 5000 } else { 1000 }
+}
+
 /// How long the push watcher waits after a fresh beat of age `age_ms`:
-/// until just past the next expected beat, never more than `interval + 1s`.
+/// until just past the next expected beat, never more than `interval + jitter`.
 fn push_wait_ms(interval_ms: i64, age_ms: i64) -> i64 {
-    (interval_ms - age_ms.max(0)).clamp(0, interval_ms) + 1000
+    let jitter = push_jitter_ms(interval_ms);
+    (interval_ms - age_ms.max(0)).clamp(0, interval_ms) + jitter
 }
 
 pub struct Engine {
@@ -430,10 +446,15 @@ impl Engine {
         if self.network_offline().await {
             return Some(self.canary.recheck_interval().min(PUSH_HOLD_MAX));
         }
-        let grace = Duration::from_secs(
+        let configured = Duration::from_secs(
             (monitor.interval.max(1) + monitor.maxretries.max(0) * monitor.retry_interval.max(1))
                 as u64,
-        )
+        );
+        let grace = if self.boot_delay_push {
+            configured.max(PUSH_GRACE_MIN)
+        } else {
+            configured
+        }
         .min(PUSH_GRACE_MAX);
         self.canary
             .grace_remaining(grace)
@@ -755,6 +776,28 @@ impl Engine {
         }
     }
 
+    /// Warm uptime windows for a page of monitors under one lock.
+    ///
+    /// The list endpoint asked for every monitor in its own spawned task,
+    /// even when the entries were already in memory. This returns every warm
+    /// hit synchronously; the caller only pays for the cold misses.
+    pub fn cached_windows_many(
+        &self,
+        ids: &[i64],
+    ) -> std::collections::HashMap<i64, heartbeats::UptimeWindows> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let cache = self.uptime.lock().unwrap();
+        ids.iter()
+            .filter_map(|id| {
+                let windows = match cache.get(id)? {
+                    UptimeEntry::Runs { runs, .. } => runs.windows(now_ms),
+                    UptimeEntry::Scanned { windows, .. } => *windows,
+                };
+                Some((*id, windows))
+            })
+            .collect()
+    }
+
     async fn uptime_windows_locked(&self, guard: &MonitorGuard) -> heartbeats::UptimeWindows {
         match self.cached_windows(guard.monitor_id()) {
             Some(windows) => windows,
@@ -1022,12 +1065,23 @@ impl Engine {
     /// notification flow come from the shared record path). An empty group
     /// is pending rather than up.
     async fn group_check(&self, monitor: &Monitor) -> (i64, String) {
-        let children: Vec<(i64, String, i64)> =
-            sqlx::query_as("SELECT id, name, active FROM monitors WHERE parent = ?")
-                .bind(monitor.id)
-                .fetch_all(&self.pool)
-                .await
-                .unwrap_or_default();
+        // Children and their latest status in one statement. The old loop
+        // ran `heartbeats::latest` per child (an N+1 on every group interval);
+        // the correlated subquery is one index seek per child on
+        // `(monitor_id, time DESC, id DESC, status)`.
+        let children: Vec<(i64, String, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT m.id, m.name, m.active,
+                    (SELECT h.status FROM heartbeats h
+                      WHERE h.monitor_id = m.id
+                      ORDER BY h.time DESC, h.id DESC LIMIT 1) AS status
+               FROM monitors m
+              WHERE m.parent = ?
+              ORDER BY m.id",
+        )
+        .bind(monitor.id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
 
         if children.is_empty() {
             return (PENDING, "Group empty".to_string());
@@ -1037,7 +1091,7 @@ impl Engine {
         let mut down: Vec<String> = Vec::new();
         let mut pending: Vec<String> = Vec::new();
 
-        for (id, name, active) in children {
+        for (id, name, active, status) in children {
             if active == 0 {
                 continue;
             }
@@ -1046,26 +1100,24 @@ impl Engine {
             } else {
                 name
             };
-            match heartbeats::latest(&self.pool, id).await.ok().flatten() {
+            match status {
                 None => {
                     if worst == UP {
                         worst = PENDING;
                     }
                     pending.push(label);
                 }
-                Some(beat) => match beat.status {
-                    DOWN => {
-                        worst = DOWN;
-                        down.push(label);
+                Some(DOWN) => {
+                    worst = DOWN;
+                    down.push(label);
+                }
+                Some(PENDING) => {
+                    if worst != DOWN {
+                        worst = PENDING;
                     }
-                    PENDING => {
-                        if worst != DOWN {
-                            worst = PENDING;
-                        }
-                        pending.push(label);
-                    }
-                    _ => {}
-                },
+                    pending.push(label);
+                }
+                Some(_) => {}
             }
         }
 
@@ -1138,7 +1190,7 @@ impl Engine {
                     heartbeats::millis_since(&beat.time),
                     Instant::now(),
                 );
-                if beat_age <= interval_ms + 1000 {
+                if beat_age <= interval_ms + push_jitter_ms(interval_ms) {
                     let wait = push_wait_ms(interval_ms, beat_age);
                     if !self.pause(Duration::from_millis(wait as u64)).await {
                         return;
@@ -1264,24 +1316,32 @@ impl Engine {
         Ok(recorded)
     }
 
-    /// SSE `heartbeat` event, shaped like the Node live update.
+    /// SSE `heartbeat` event, shaped like the Node live update. Built only
+    /// when a stream listens: this runs once per check per monitor.
     fn publish_heartbeat(&self, monitor: &Monitor, beat: &Beat, uptime: heartbeats::UptimeWindows) {
-        self.events.publish(json!({
-            "type": "heartbeat",
-            "monitorId": monitor.id,
-            "patch": {
-                "status": beat.status,
-                "ping": beat.ping,
-                "lastCheck": beat.time,
-                "lastMessage": beat.msg,
-                "uptime24h": uptime.day,
-                "uptime7d": uptime.week,
-                "uptime30d": uptime.month,
-            }
-        }));
+        self.events.publish_lazy(|| {
+            json!({
+                "type": "heartbeat",
+                "monitorId": monitor.id,
+                "patch": {
+                    "status": beat.status,
+                    "ping": beat.ping,
+                    "lastCheck": beat.time,
+                    "lastMessage": beat.msg,
+                    "uptime24h": uptime.day,
+                    "uptime7d": uptime.week,
+                    "uptime30d": uptime.month,
+                }
+            })
+        });
     }
 
     /// One HTTP check. `Ok((ping_ms, message))` means UP.
+    ///
+    /// Uses fresh connections (`pool_max_idle_per_host(0)`) so probes never
+    /// inherit a half-closed 60 s idle socket from nginx/NAT, and retries
+    /// once after a brief pause on transient transport errors (connect reset,
+    /// EOF, timeout — never on HTTP status codes or invalid TLS certificates).
     async fn http_check(&self, monitor: &Monitor) -> Result<(f64, String), String> {
         let url = monitor
             .url
@@ -1298,36 +1358,76 @@ impl Engine {
             .map_err(|_| format!("Invalid HTTP method: {raw_method}"))?;
 
         // Node patches a zero timeout at runtime to 80% of the interval.
-        let timeout = if monitor.timeout > 0 {
+        let timeout_secs = if monitor.timeout > 0 {
             monitor.timeout
         } else {
             ((monitor.interval as f64) * 0.8).floor() as i64
-        };
+        }
+        .max(1);
+        let budget = Duration::from_secs(timeout_secs as u64);
 
         let client = self.client_for(monitor.ignore_tls != 0, monitor.maxredirects);
         let started = Instant::now();
-        let response = client
-            .request(method, url)
-            .timeout(Duration::from_secs(timeout.max(1) as u64))
+        let response = match client
+            .request(method.clone(), url)
+            .timeout(budget)
             .send()
             .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    format!("timeout of {}ms exceeded", timeout.max(1) * 1000)
-                } else {
-                    // The URL is already the alert's target line.
-                    error_chain(&error.without_url())
+        {
+            Ok(response) => response,
+            Err(first_error) => {
+                if let Some(retry_timeout) =
+                    self.http_retry_timeout(&first_error, timeout_secs, started.elapsed())
+                    && self.pause(HTTP_RETRY_PAUSE).await
+                {
+                    let retry_started = Instant::now();
+                    match client
+                        .request(method, url)
+                        .timeout(retry_timeout)
+                        .send()
+                        .await
+                    {
+                        Ok(response) => {
+                            let ping = retry_started.elapsed().as_secs_f64() * 1000.0;
+                            return check_http_status(monitor, response, ping);
+                        }
+                        Err(retry_error) => {
+                            return Err(format_http_error(retry_error, timeout_secs));
+                        }
+                    }
                 }
-            })?;
+                return Err(format_http_error(first_error, timeout_secs));
+            }
+        };
         let ping = started.elapsed().as_secs_f64() * 1000.0;
-        let status = response.status().as_u16();
+        check_http_status(monitor, response, ping)
+    }
 
-        if accepted_status(&monitor.accepted_statuscodes, status) {
-            let reason = response.status().canonical_reason().unwrap_or("");
-            Ok((ping, format!("{status} - {reason}")))
+    /// Timeout for the single fast transport retry, or `None` when the error
+    /// should fail immediately (TLS cert mismatch, canary already offline, or
+    /// too little timeout budget left).
+    fn http_retry_timeout(
+        &self,
+        error: &reqwest::Error,
+        timeout_secs: i64,
+        elapsed: Duration,
+    ) -> Option<Duration> {
+        if timeout_secs < 5 || !self.canary.status().online {
+            return None;
+        }
+        if !is_transient_transport_error(error) {
+            return None;
+        }
+        let budget = Duration::from_secs(timeout_secs as u64);
+        let remaining = budget.saturating_sub(elapsed + HTTP_RETRY_PAUSE);
+        if remaining >= Duration::from_secs(3) {
+            Some(remaining.min(Duration::from_secs(15)))
+        } else if error.is_timeout() && timeout_secs >= 15 {
+            // A long request whose TCP socket stalled across a brief uplink
+            // flap gets one short confirmation probe on a fresh socket.
+            Some(Duration::from_secs(10))
         } else {
-            // Node rejects through axios validateStatus with this message.
-            Err(format!("Request failed with status code {status}"))
+            None
         }
     }
 
@@ -1421,6 +1521,14 @@ impl Engine {
             .redirect(reqwest::redirect::Policy::limited(
                 maxredirects.max(0) as usize
             ))
+            // Monitoring probes run every 60 s, right when nginx/Cloudflare/NAT
+            // drop idle keep-alive sockets. Never reuse stale idle connections,
+            // and bound connect time so a dropped SYN fails in 10 s instead of
+            // stalling for a 48 s request timeout.
+            .pool_max_idle_per_host(0)
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .tcp_keepalive(Some(Duration::from_secs(10)))
+            .user_agent("KoreMonitor/1.0")
             .timeout(Duration::from_secs(120));
         if ignore_tls {
             builder = builder.danger_accept_invalid_certs(true);
@@ -1430,6 +1538,40 @@ impl Engine {
         self.clients.lock().unwrap().insert(key, client.clone());
         client
     }
+}
+
+fn check_http_status(
+    monitor: &Monitor,
+    response: reqwest::Response,
+    ping: f64,
+) -> Result<(f64, String), String> {
+    let status = response.status().as_u16();
+    if accepted_status(&monitor.accepted_statuscodes, status) {
+        let reason = response.status().canonical_reason().unwrap_or("");
+        Ok((ping, format!("{status} - {reason}")))
+    } else {
+        // Node rejects through axios validateStatus with this message.
+        Err(format!("Request failed with status code {status}"))
+    }
+}
+
+fn format_http_error(error: reqwest::Error, timeout_secs: i64) -> String {
+    if error.is_timeout() {
+        format!("timeout of {}ms exceeded", timeout_secs * 1000)
+    } else {
+        // The URL is already the alert's target line.
+        error_chain(&error.without_url())
+    }
+}
+
+/// True for network/socket errors worth one immediate confirmation retry on a
+/// fresh connection; false for deterministic failures like invalid TLS certs.
+fn is_transient_transport_error(error: &reqwest::Error) -> bool {
+    if !(error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()) {
+        return false;
+    }
+    let detail = error_chain(error).to_ascii_lowercase();
+    !detail.contains("certificate") && !detail.contains("invalid peer")
 }
 
 /// An error and everything beneath it: `Display` of a `reqwest::Error` stops
@@ -1939,5 +2081,52 @@ mod tests {
         // A normal, instant check waits the configured interval.
         let quick = Engine::next_delay(Instant::now(), 60);
         assert!(quick > Duration::from_secs(59) && quick <= Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn http_check_retries_once_on_transient_transport_drop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            for attempt in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    // Drop the connection abruptly to simulate a reset/stale socket.
+                    drop(stream);
+                    continue;
+                }
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let (pool, engine) = scratch_engine().await;
+        let monitor = sqlx::query_as::<_, Monitor>(
+            "INSERT INTO monitors (name, type, url, interval, timeout) VALUES ('flaky', 'http', ?, 60, 10) RETURNING *",
+        )
+        .bind(format!("http://{addr}/"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let (ping, msg) = engine
+            .http_check(&monitor)
+            .await
+            .expect("second attempt should succeed");
+        assert!(ping >= 0.0);
+        assert!(msg.starts_with("200"), "{msg}");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

@@ -24,14 +24,13 @@ export interface BoardView {
     strips: Map<number, Strip>;
     selected: Set<number>;
     collapsed: Set<number>;
-    /** Groups are forced open while a filter or search is active so matches are never hidden. */
+    /** Whether groups are forced open while a filter or search is active so matches are never hidden. */
     forceOpen: boolean;
     openId: number | null;
     cursorId: number | null;
     /** Rows highlighted by the latest status-change batch. */
     cueRows: Set<number>;
     cueSeq: number;
-    now: number;
 }
 
 export const BoardActionsContext = createContext<BoardActions | null>(null);

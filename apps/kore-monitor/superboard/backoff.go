@@ -21,8 +21,10 @@ import (
 const (
 	// backoffFloor keeps a full-jitter draw of ~0 from becoming a busy loop.
 	backoffFloor = 100 * time.Millisecond
-	// backoffMax caps the exponential ceiling.
-	backoffMax = 60 * time.Second
+	// backoffMax caps the exponential ceiling. Kept well below a typical 60 s
+	// push monitor interval so an agent reconnects promptly after a brief
+	// uplink/tunnel flap while still spreading fleet retries with full jitter.
+	backoffMax = 15 * time.Second
 	// retryAfterMax caps a server-supplied Retry-After: a misconfigured or
 	// hostile answer must not park the agent for hours. Samples keep
 	// buffering meanwhile, so waiting is cheap, but not unbounded.

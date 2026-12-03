@@ -92,7 +92,7 @@ pub async fn signal() {
 /// Kept here, outside `metrics/`, as the narrowest possible hook: it only
 /// reads the latest cache and inserts like `Metrics::store` does.
 pub async fn flush_live_metrics(metrics: &crate::metrics::Metrics) -> usize {
-    let pending: Vec<(i64, String, i64, serde_json::Value)> = {
+    let pending: Vec<(i64, String, i64, std::sync::Arc<serde_json::Value>)> = {
         let cache = metrics.latest.lock().unwrap();
         cache
             .entries
@@ -112,13 +112,20 @@ pub async fn flush_live_metrics(metrics: &crate::metrics::Metrics) -> usize {
         let Ok(encoded) = crate::metrics::validate_metrics(&payload) else {
             continue;
         };
-        let inserted =
-            sqlx::query("INSERT INTO metrics_raw (monitor_id, time, payload) VALUES (?, ?, ?)")
-                .bind(monitor_id)
-                .bind(&time)
-                .bind(&encoded)
-                .execute(&metrics.pool)
-                .await;
+        let scalars = crate::metrics::history::readings_from_metrics(&payload);
+        let inserted = sqlx::query(
+            "INSERT INTO metrics_raw (monitor_id, time, payload, cpu, ram, gpu, vram)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(monitor_id)
+        .bind(&time)
+        .bind(&encoded)
+        .bind(scalars.cpu)
+        .bind(scalars.ram)
+        .bind(scalars.gpu)
+        .bind(scalars.vram)
+        .execute(&metrics.pool)
+        .await;
         match inserted {
             Ok(_) => written += 1,
             Err(error) => {

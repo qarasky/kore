@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useEffect, useState } from "react";
+import { memo } from "react";
 import { IconButton, StatusDot, pointFromEvent, type MenuPoint, type Status } from "@qarasky/kore-ui";
 import { MoreHorizontal } from "lucide-react";
 import type {
@@ -20,17 +20,19 @@ import {
     formatBytes,
     formatBytesPair,
     formatDuration,
+    parseTimestamp,
     percentage,
     smartWarning,
     updatesStatus,
 } from "@/lib/fleet-presentation";
 import { linkStatusLabel, linkTone, sortLinks } from "@/lib/links";
 import { cardMute } from "@/lib/mute";
+import { useAgeClock, useClock } from "@/hooks/use-clock";
 import { ContainerRows } from "@/components/fleet/container-rows";
 import { CoreSquares } from "@/components/fleet/core-squares";
 import { MetricBar, UsageBar } from "@/components/fleet/metric-bar";
 import { ProviderLogo } from "@/components/fleet/provider-logo";
-import { LinkStatusDot } from "./website-links";
+import { LinkStatusDot } from "./link-status-dot";
 
 export interface FleetServer {
     monitor: MonitorSummary;
@@ -42,52 +44,42 @@ export interface FleetServer {
 }
 
 /**
- * "12s ago", ticking on its own once a second.
+ * "12s ago", ticking on its own.
  *
- * Isolated so the per-second tick re-renders one text node per card instead
- * of the whole card (which would defeat FleetCard's memo).
+ * Isolated so the tick re-renders one text node per card instead of the whole
+ * card (which would defeat FleetCard's memo), and backed by the page-wide
+ * clock so every card shares one timer instead of owning one.
  */
 function SampleAge({ time }: { time: string }) {
-    const [now, setNow] = useState(Date.now);
-    useEffect(() => {
-        const timer = window.setInterval(() => {
-            if (!document.hidden) {
-                setNow(Date.now());
-            }
-        }, 1000);
-        return () => window.clearInterval(timer);
-    }, []);
+    const now = useClock(1000);
     return <>{ageOf(time, now)} ago</>;
 }
 
-/** "muted 2d ago" under the status badge. Ticks on its own like SampleAge. */
+/** "muted 2d ago" under the status badge; past a minute it ticks every 15 s. */
 function MutedAge({ since }: { since: string | null }) {
-    const [now, setNow] = useState(Date.now);
-    useEffect(() => {
-        const timer = window.setInterval(() => {
-            if (!document.hidden) {
-                setNow(Date.now());
-            }
-        }, 1000);
-        return () => window.clearInterval(timer);
-    }, []);
+    const now = useAgeClock(since);
     return <span className="fleet-muted tnum">{since ? `muted ${ageOf(since, now)} ago` : "muted"}</span>;
+}
+
+/** The oldest last-backup time among the shown agents: the age label's anchor. */
+function oldestBackup(agents: BackupAgentSummary[]): string | null {
+    let oldest: string | null = null;
+    for (const agent of agents) {
+        const time = agent.lastCompletedRun?.exportFinishedAt ?? agent.lastCompletedRun?.completedAt ?? null;
+        if (time && (oldest === null || parseTimestamp(time) < parseTimestamp(oldest))) {
+            oldest = time;
+        }
+    }
+    return oldest;
 }
 
 /**
  * One "last backup … ago" line per backup agent, under "Updated". Ticks on
- * its own like SampleAge, so the card's memo holds.
+ * its own like SampleAge (every 15 s once the newest is over a minute old),
+ * so the card's memo holds.
  */
 function BackupLines({ agents }: { agents: BackupAgentSummary[] }) {
-    const [now, setNow] = useState(Date.now);
-    useEffect(() => {
-        const timer = window.setInterval(() => {
-            if (!document.hidden) {
-                setNow(Date.now());
-            }
-        }, 1000);
-        return () => window.clearInterval(timer);
-    }, []);
+    const now = useAgeClock(oldestBackup(agents));
     return (
         <>
             {backupLines(agents, now).map((line) => (

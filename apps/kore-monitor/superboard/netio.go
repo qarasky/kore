@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/shirou/gopsutil/v4/load"
-	"github.com/shirou/gopsutil/v4/net"
 )
 
 // Host I/O and load collectors.
@@ -31,7 +30,7 @@ func collectLoad() *Load {
 // loopback. Virtual interfaces are kept in the payload — the server decides
 // what to sum for the card, and a raw list is lossless.
 func collectNet() []NetInterface {
-	counters, err := net.IOCounters(true)
+	counters, err := readNetInterfaces()
 	if err != nil {
 		stats.recordCollectorError("net")
 		return nil
@@ -39,14 +38,10 @@ func collectNet() []NetInterface {
 
 	var out []NetInterface
 	for _, c := range counters {
-		if c.Name == "lo" || c.Name == "lo0" {
+		if c.Iface == "lo" || c.Iface == "lo0" {
 			continue
 		}
-		out = append(out, NetInterface{
-			Iface:   c.Name,
-			RxBytes: c.BytesRecv,
-			TxBytes: c.BytesSent,
-		})
+		out = append(out, c)
 	}
 	stats.recordCollectorRecovered("net")
 	sort.Slice(out, func(i, j int) bool { return out[i].Iface < out[j].Iface })
@@ -63,14 +58,9 @@ func collectDiskIO() []DiskIO {
 		return nil
 	}
 
-	names := make([]string, 0, len(counters))
-	for name := range counters {
-		names = append(names, name)
-	}
-
 	stats.recordCollectorRecovered("diskio")
 	var out []DiskIO
-	for _, name := range wholeDisks(names) {
+	for _, name := range wholeDiskNames(counters) {
 		c := counters[name]
 		out = append(out, DiskIO{
 			Device:     name,
@@ -78,6 +68,24 @@ func collectDiskIO() []DiskIO {
 			WriteBytes: c.WriteBytes,
 		})
 	}
+	return out
+}
+
+// wholeDiskNames filters partition names out of a counter map without
+// building a second presence map or a temporary name slice: the map already
+// answers "is the parent present".
+func wholeDiskNames(counters map[string]diskCounters) []string {
+	out := make([]string, 0, len(counters))
+	for name := range counters {
+		base := stripPartitionSuffix(name)
+		if base != name {
+			if _, present := counters[base]; present {
+				continue
+			}
+		}
+		out = append(out, name)
+	}
+	sort.Strings(out)
 	return out
 }
 

@@ -43,7 +43,7 @@ const (
 	// agent that lost the backend at the same time sees it come back at the
 	// same time; without a random delay the whole fleet starts draining in
 	// the same second, against a server that has just recovered.
-	drainStartJitter = 30 * time.Second
+	drainStartJitter = 15 * time.Second
 	// quarantinePerMinute caps how many rejected (400/413) samples may be
 	// discarded per minute; past it they stay buffered (see
 	// quarantineLimiter).
@@ -89,9 +89,10 @@ func newDelivery(client pusher, buffer *sampleBuffer, interval time.Duration) *d
 		client:   client,
 		buffer:   buffer,
 		interval: interval,
-		// A live push should finish well before the sample after next; the
-		// queue absorbs a slow one, so this can be generous.
-		liveTimeout:  min(defaultPushTimeout, max(5*time.Second, 2*interval)),
+		// A live push should finish well before the sample after next; a 10 s
+		// floor absorbs brief tunnel/ISP jitter without spilling to disk and
+		// entering backoff.
+		liveTimeout:  min(defaultPushTimeout, max(10*time.Second, 2*interval)),
 		drainTimeout: defaultPushTimeout,
 		drainGap:     drainGap,
 		drainJitter:  drainStartJitter,
@@ -146,15 +147,20 @@ func (d *delivery) offer(payload *Payload) {
 	d.signal()
 }
 
-// popLive takes the oldest in-memory sample.
+// popLive takes the oldest in-memory sample. The queue keeps its backing
+// array (and never retains a popped payload pointer) between samples: the
+// live path runs once a second for the life of the process.
 func (d *delivery) popLive() *Payload {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if len(d.live) == 0 {
+		d.live = d.live[:0]
 		return nil
 	}
 	p := d.live[0]
-	d.live = d.live[1:]
+	copy(d.live, d.live[1:])
+	d.live[len(d.live)-1] = nil
+	d.live = d.live[:len(d.live)-1]
 	return p
 }
 
@@ -172,7 +178,9 @@ func (d *delivery) keep(payload *Payload) {
 		stats.recordDrop()
 		return
 	}
-	d.live = append([]*Payload{payload}, d.live...)
+	d.live = append(d.live, nil)
+	copy(d.live[1:], d.live[:len(d.live)-1])
+	d.live[0] = payload
 }
 
 // spillLive moves every in-memory sample to disk (no-op without a buffer).
@@ -237,6 +245,10 @@ func (d *delivery) run(ctx context.Context) error {
 	defer d.spillLive()
 	lastLog := time.Time{}
 	lastConfigLog := time.Time{}
+	// One reused timer backs the idle wakeup; time.After allocated a new
+	// channel every second the queue was empty.
+	idle := time.NewTimer(time.Second)
+	defer idle.Stop()
 
 	for {
 		if ctx.Err() != nil {
@@ -259,11 +271,18 @@ func (d *delivery) run(ctx context.Context) error {
 			}
 			fromDisk = true
 		} else if payload = d.popLive(); payload == nil {
+			if !idle.Stop() {
+				select {
+				case <-idle.C:
+				default:
+				}
+			}
+			idle.Reset(time.Second)
 			select {
 			case <-ctx.Done():
 				return nil
 			case <-d.wake:
-			case <-time.After(time.Second):
+			case <-idle.C:
 			}
 			continue
 		}

@@ -325,7 +325,12 @@ export function kioskChecks(
     const byGroup = new Map<number, MonitorSummary[]>();
     for (const check of checks) {
         const key = check.parent != null && roster.get(check.parent)?.type === "group" ? check.parent : 0;
-        byGroup.set(key, [...(byGroup.get(key) ?? []), check]);
+        const list = byGroup.get(key);
+        if (list) {
+            list.push(check);
+        } else {
+            byGroup.set(key, [check]);
+        }
     }
 
     const chips: KioskChip[] = [];

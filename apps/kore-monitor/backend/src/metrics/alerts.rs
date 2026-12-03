@@ -26,8 +26,6 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use serde_json::Value;
-
 use crate::metrics::Metrics;
 use crate::monitors::Monitor;
 use crate::notify;
@@ -110,17 +108,32 @@ impl AlertState {
     }
 }
 
+/// The alert-relevant readings of one sample: CPU, RAM, the fullest disk and
+/// its mount. Extracted from the shared cache value under its lock; the
+/// evaluator never receives the whole 60 KB payload.
+#[derive(Debug, Clone, Default)]
+pub struct Readings {
+    pub cpu: Option<f64>,
+    pub ram: Option<f64>,
+    pub disk: Option<f64>,
+    pub disk_mount: Option<String>,
+}
+
 /// Extract readings from one decoded metrics payload. The disk reading is
 /// the fullest mount.
-pub fn readings_from(metrics: &Value) -> (Option<f64>, Option<f64>, Option<f64>, Option<String>) {
-    let finite = |value: Option<&Value>| value.and_then(Value::as_f64).filter(|v| v.is_finite());
+pub fn readings_from(metrics: &serde_json::Value) -> Readings {
+    let finite = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite())
+    };
 
     let cpu = finite(metrics.get("cpu").and_then(|cpu| cpu.get("percent")));
     let ram = finite(metrics.get("mem").and_then(|mem| mem.get("percent")));
 
     let mut disk = None;
     let mut disk_mount = None;
-    if let Some(mounts) = metrics.get("disk").and_then(Value::as_array) {
+    if let Some(mounts) = metrics.get("disk").and_then(serde_json::Value::as_array) {
         for mount in mounts {
             if let Some(percent) = finite(mount.get("percent"))
                 && disk.is_none_or(|current| percent > current)
@@ -128,13 +141,18 @@ pub fn readings_from(metrics: &Value) -> (Option<f64>, Option<f64>, Option<f64>,
                 disk = Some(percent);
                 disk_mount = mount
                     .get("mount")
-                    .and_then(Value::as_str)
+                    .and_then(serde_json::Value::as_str)
                     .map(str::to_string);
             }
         }
     }
 
-    (cpu, ram, disk, disk_mount)
+    Readings {
+        cpu,
+        ram,
+        disk,
+        disk_mount,
+    }
 }
 
 /// Pure state-machine step for one metric. Mutates `state`, returns the
@@ -258,7 +276,7 @@ pub(crate) async fn evaluate(metrics: &Metrics, monitor: &Monitor, now_ms: i64) 
         return;
     }
 
-    let Some((sample_time, sample)) = metrics.sample(monitor.id) else {
+    let Some((sample_time, readings)) = metrics.sample_readings(monitor.id) else {
         return;
     };
 
@@ -276,7 +294,12 @@ pub(crate) async fn evaluate(metrics: &Metrics, monitor: &Monitor, now_ms: i64) 
         return;
     }
 
-    let (cpu, ram, disk, disk_mount) = readings_from(&sample);
+    let (cpu, ram, disk, disk_mount) = (
+        readings.cpu,
+        readings.ram,
+        readings.disk,
+        readings.disk_mount,
+    );
     // Continuity scales with the monitor's cadence: one or two missed
     // samples are tolerated, a silence of three intervals is not. The base
     // tolerance covers monitors without a usable interval.
@@ -354,14 +377,21 @@ mod tests {
                 { "mount": "/broken" }
             ]
         });
-        let (cpu, ram, disk, mount) = readings_from(&metrics);
+        let readings = readings_from(&metrics);
+        let (cpu, ram, disk, mount) = (
+            readings.cpu,
+            readings.ram,
+            readings.disk,
+            readings.disk_mount,
+        );
         assert_eq!(cpu, Some(42.5));
         assert_eq!(ram, Some(70.0));
         assert_eq!(disk, Some(91.25));
         assert_eq!(mount.as_deref(), Some("/data"));
 
-        let (cpu, ram, disk, mount) = readings_from(&json!({}));
-        assert!(cpu.is_none() && ram.is_none() && disk.is_none() && mount.is_none());
+        let empty = readings_from(&json!({}));
+        assert!(empty.cpu.is_none() && empty.ram.is_none() && empty.disk.is_none());
+        assert!(empty.disk_mount.is_none());
     }
 
     #[test]

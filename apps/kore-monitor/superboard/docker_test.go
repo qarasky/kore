@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -202,6 +204,199 @@ func TestApplyDockerKeepsLastGoodSnapshot(t *testing.T) {
 	}
 	if !strings.Contains(collector.dockerError, "exceeded") || !strings.Contains(collector.dockerError, "ago") {
 		t.Fatalf("error %q must name the failure and the age of the kept data", collector.dockerError)
+	}
+}
+
+// TestCollectDockerSocketCachesInspectMetadata proves the per-container
+// inspect call is skipped while the list state and status are unchanged, and
+// runs again when the status (health, restart) changes.
+func TestCollectDockerSocketCachesInspectMetadata(t *testing.T) {
+	dir, err := os.MkdirTemp("", "dsock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "s.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	listStatus := "Up 2 hours (healthy)"
+	inspects := 0
+
+	started := time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1.43/containers/json", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		status := listStatus
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]map[string]any{{
+			"Id": "0123456789ab", "Names": []any{"/api"}, "Image": "img",
+			"State": "running", "Status": status,
+			"Ports": []any{},
+		}})
+	})
+	mux.HandleFunc("/v1.43/containers/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/json") {
+			mu.Lock()
+			inspects++
+			status := "healthy"
+			if strings.Contains(listStatus, "(unhealthy)") {
+				status = "unhealthy"
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"State":{"Status":"running","StartedAt":"` + started +
+				`","Health":{"Status":"` + status + `"}},"NetworkSettings":{"Ports":{"80/tcp":[{"HostIp":"0.0.0.0","HostPort":"8080"}]}}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	var newConns atomic.Int64
+	server := &http.Server{
+		Handler: mux,
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				newConns.Add(1)
+			}
+		},
+	}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = listener.Close()
+	})
+
+	first, err := collectDockerSocket(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The human-readable uptime half of Status ages ("Up 2 hours" -> "Up 3
+	// hours") and must not force an inspect; only the health marker matters.
+	mu.Lock()
+	listStatus = "Up 3 hours (healthy)"
+	mu.Unlock()
+	second, err := collectDockerSocket(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	afterTwo := inspects
+	mu.Unlock()
+	if afterTwo != 1 {
+		t.Fatalf("inspect calls = %d for two passes, want 1 (metadata is immutable)", afterTwo)
+	}
+	for i, containers := range [][]Container{first, second} {
+		if len(containers) != 1 {
+			t.Fatalf("pass %d: %d containers", i, len(containers))
+		}
+		c := containers[0]
+		if c.Health != "healthy" {
+			t.Fatalf("pass %d: health = %q", i, c.Health)
+		}
+		if len(c.Ports) != 1 || c.Ports[0] != "8080:80" {
+			t.Fatalf("pass %d: ports = %v", i, c.Ports)
+		}
+		if c.Uptime < 7100 || c.Uptime > 7300 {
+			t.Fatalf("pass %d: uptime = %d, want ~2h", i, c.Uptime)
+		}
+	}
+
+	// A health transition is visible in the list Status and forces a fresh
+	// inspect; the cached healthy reading must not survive it.
+	mu.Lock()
+	listStatus = "Up 2 hours (unhealthy)"
+	mu.Unlock()
+	third, err := collectDockerSocket(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	afterThree := inspects
+	mu.Unlock()
+	if afterThree != 2 {
+		t.Fatalf("inspect calls = %d after a status change, want 2", afterThree)
+	}
+	if third[0].Health != "unhealthy" {
+		t.Fatalf("health after transition = %q, want unhealthy", third[0].Health)
+	}
+	if len(third[0].Ports) != 1 || third[0].Ports[0] != "8080:80" {
+		t.Fatalf("ports after transition = %v", third[0].Ports)
+	}
+
+	// Age the entry past the refresh interval: even with nothing changed in
+	// the list, the periodic refresh re-reads inspect.
+	key := dockerInspectKey(path, "0123456789ab")
+	dockerInspectCache.mu.Lock()
+	meta := dockerInspectCache.last[key]
+	meta.inspectedAt = time.Now().Add(-dockerInspectRefreshInterval - time.Second)
+	dockerInspectCache.last[key] = meta
+	dockerInspectCache.mu.Unlock()
+	if _, err := collectDockerSocket(path); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	afterRefresh := inspects
+	mu.Unlock()
+	if afterRefresh != 3 {
+		t.Fatalf("inspect calls = %d after the periodic refresh interval, want 3", afterRefresh)
+	}
+
+	// A restart resets the list's uptime to seconds; the cached start time
+	// is now wrong and inspect must run again.
+	mu.Lock()
+	listStatus = "Up 5 seconds (unhealthy)"
+	mu.Unlock()
+	if _, err := collectDockerSocket(path); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	afterRestart := inspects
+	mu.Unlock()
+	if afterRestart != 4 {
+		t.Fatalf("inspect calls = %d after a restart, want 4", afterRestart)
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("accepted %d unix connections across 5 passes, want 1 (keep-alive)", got)
+	}
+}
+
+func resetDockerFailuresForTest() {
+	dockerHealth.mu.Lock()
+	dockerHealth.consecutive = 0
+	dockerHealth.nextAttempt = time.Time{}
+	dockerHealth.lastErr = nil
+	dockerHealth.socket = ""
+	dockerHealth.mu.Unlock()
+}
+
+func TestDockerBacksOffAfterRepeatedFailures(t *testing.T) {
+	resetDockerFailuresForTest()
+	t.Cleanup(resetDockerFailuresForTest)
+	t.Setenv("DOCKER_HOST", "unix:///tmp/does-not-exist-backoff.sock")
+
+	for attempt := 1; attempt <= dockerBackoffAfterFailures; attempt++ {
+		if _, err := collectDocker(); err == nil {
+			t.Skip("docker unexpectedly reachable in test env")
+		}
+		if attempt < dockerBackoffAfterFailures && !dockerAttemptDue() {
+			t.Fatalf("backed off after %d failures, want %d", attempt, dockerBackoffAfterFailures)
+		}
+	}
+	if dockerAttemptDue() {
+		t.Fatalf("%d consecutive failures must back the poll off", dockerBackoffAfterFailures)
+	}
+	err := dockerBackedOffError()
+	if err == nil || !strings.Contains(err.Error(), "/tmp/does-not-exist-backoff.sock") {
+		t.Fatalf("backed-off error %q should keep the last reason", err)
+	}
+
+	dockerNoteSuccess()
+	if !dockerAttemptDue() {
+		t.Fatal("a success must clear the backoff")
 	}
 }
 

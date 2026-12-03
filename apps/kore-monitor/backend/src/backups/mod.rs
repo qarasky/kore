@@ -703,10 +703,7 @@ impl Backups {
         rows.truncate(limit as usize);
 
         let now = Utc::now().timestamp_millis();
-        let mut agents = Vec::with_capacity(rows.len());
-        for row in rows {
-            agents.push(self.agent_summary_from_row(row, now).await?);
-        }
+        let agents = self.agent_summaries(&rows, now).await?;
         let next = if has_more {
             agents.last().map(|agent| agent.id.clone())
         } else {
@@ -1654,7 +1651,7 @@ impl Backups {
     /// and backup progress never re-snapshots the monitor roster.
     fn publish_change(&self) {
         self.events
-            .publish(serde_json::json!({ "type": "backups" }));
+            .publish_lazy(|| serde_json::json!({ "type": "backups" }));
     }
 
     fn invalidate_progress(&self) {
@@ -1837,90 +1834,155 @@ impl Backups {
 
     async fn agent_summary(&self, id: &str, now_ms: i64) -> Result<AgentSummary, Error> {
         let row = self.agent_row(id).await?;
-        self.agent_summary_from_row(row, now_ms).await
+        let mut summaries = self
+            .agent_summaries(std::slice::from_ref(&row), now_ms)
+            .await?;
+        summaries
+            .pop()
+            .ok_or_else(|| Error::Internal("agent summary missing".to_string()))
     }
 
-    async fn agent_summary_from_row(
+    /// Summaries for many agents with four batched queries.
+    ///
+    /// The per-agent version ran four queries for each row; a 200-agent list
+    /// (or the minute health pass) paid 800 round trips. Every query here
+    /// ranks the runs once per agent with a window function, ordered exactly
+    /// like the single-agent statements.
+    async fn agent_summaries(
         &self,
-        row: AgentRow,
+        rows: &[AgentRow],
         now_ms: i64,
-    ) -> Result<AgentSummary, Error> {
-        // Latest by export time. On a tie (an upload-failure report shares
-        // its bundle's export time) a completed delivery wins.
-        let latest: Option<RunRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {RUN_COLUMNS} FROM backup_runs
-              WHERE agent_id = ?
-              ORDER BY COALESCE(export_finished_at, export_started_at, created_at) DESC,
-                       status = 'completed' DESC, id DESC
-              LIMIT 1"
-        )))
-        .bind(&row.id)
-        .fetch_optional(&self.pool)
-        .await?;
+    ) -> Result<Vec<AgentSummary>, Error> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        let push_ids = |query: &mut QueryBuilder<Sqlite>, ids: &[&str]| {
+            query.push("(");
+            let mut separated = query.separated(", ");
+            for id in ids {
+                separated.push_bind(*id);
+            }
+            separated.push_unseparated(")");
+        };
 
-        let last_completed: Option<RunRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {RUN_COLUMNS} FROM backup_runs
-              WHERE agent_id = ? AND status = 'completed'
-              ORDER BY COALESCE(export_finished_at, completed_at, created_at) DESC, id DESC
-              LIMIT 1"
-        )))
-        .bind(&row.id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        let archive: Option<(String,)> = sqlx::query_as(
-            "SELECT archive_verification FROM backup_runs
-              WHERE agent_id = ? AND archive_verification IS NOT NULL
-              ORDER BY json_extract(archive_verification, '$.checkedAt') DESC, created_at DESC
-              LIMIT 1",
-        )
-        .bind(&row.id)
-        .fetch_optional(&self.pool)
-        .await?;
-        let restore: Option<(String,)> = sqlx::query_as(
-            "SELECT restore_verification FROM backup_runs
-              WHERE agent_id = ? AND restore_verification IS NOT NULL
-              ORDER BY json_extract(restore_verification, '$.checkedAt') DESC, created_at DESC
-              LIMIT 1",
-        )
-        .bind(&row.id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        let latest_run = latest.map(RunSummary::from);
-        let last_completed_run = last_completed.map(RunSummary::from);
-        let health = runs::health_for(
-            row.enabled != 0,
-            &row.created_at,
-            latest_run.as_ref(),
-            last_completed_run.as_ref(),
-            now_ms,
+        let mut latest_query = QueryBuilder::<Sqlite>::new("SELECT ");
+        latest_query.push(RUN_COLUMNS);
+        latest_query.push(" FROM (SELECT ");
+        latest_query.push(RUN_COLUMNS);
+        latest_query.push(
+            ", ROW_NUMBER() OVER (
+                 PARTITION BY agent_id
+                 ORDER BY COALESCE(export_finished_at, export_started_at, created_at) DESC,
+                          status = 'completed' DESC, id DESC) AS rn
+             FROM backup_runs WHERE agent_id IN ",
         );
-        let last_error_code = latest_run.as_ref().and_then(|run| run.error_code.clone());
+        push_ids(&mut latest_query, &ids);
+        latest_query.push(") WHERE rn = 1");
+        let latest: Vec<RunRow> = latest_query.build_query_as().fetch_all(&self.pool).await?;
 
-        Ok(AgentSummary {
-            id: row.id,
-            name: row.name,
-            monitor_id: row.monitor_id,
-            enabled: row.enabled != 0,
-            credential_active: row.credential_active != 0,
-            interval_seconds: row.interval_seconds,
-            retention_count: row.retention_count,
-            created_at: row.created_at,
-            health: health.to_string(),
-            last_error_code,
-            latest_run,
-            last_completed_run,
-            latest_archive_verification: runs::parse_verification(
-                archive.as_ref().map(|(value,)| value.as_str()),
-            ),
-            latest_restore_verification: runs::parse_verification(
-                restore.as_ref().map(|(value,)| value.as_str()),
-            ),
-            reported_version: row.reported_version,
-            version_reported_at: row.version_reported_at,
-            update_status: row.update_status,
-        })
+        let mut completed_query = QueryBuilder::<Sqlite>::new("SELECT ");
+        completed_query.push(RUN_COLUMNS);
+        completed_query.push(" FROM (SELECT ");
+        completed_query.push(RUN_COLUMNS);
+        completed_query.push(
+            ", ROW_NUMBER() OVER (
+                 PARTITION BY agent_id
+                 ORDER BY COALESCE(export_finished_at, completed_at, created_at) DESC,
+                          id DESC) AS rn
+             FROM backup_runs WHERE status = 'completed' AND agent_id IN ",
+        );
+        push_ids(&mut completed_query, &ids);
+        completed_query.push(") WHERE rn = 1");
+        let last_completed: Vec<RunRow> = completed_query
+            .build_query_as()
+            .fetch_all(&self.pool)
+            .await?;
+
+        async fn latest_verification(
+            pool: &SqlitePool,
+            ids: &[&str],
+            column: &'static str,
+        ) -> sqlx::Result<HashMap<String, String>> {
+            // The column is one of two internal constants, never user input.
+            let mut query = QueryBuilder::<Sqlite>::new("SELECT agent_id, ");
+            query.push(column);
+            query.push(" FROM (SELECT agent_id, ");
+            query.push(column);
+            query.push(
+                ", ROW_NUMBER() OVER (
+                     PARTITION BY agent_id
+                     ORDER BY json_extract(",
+            );
+            query.push(column);
+            query.push(
+                ", '$.checkedAt') DESC, created_at DESC) AS rn
+                 FROM backup_runs
+                 WHERE agent_id IN ",
+            );
+            query.push("(");
+            let mut separated = query.separated(", ");
+            for id in ids {
+                separated.push_bind(*id);
+            }
+            separated.push_unseparated(")");
+            query.push(" AND ");
+            query.push(column);
+            query.push(" IS NOT NULL) WHERE rn = 1");
+            let values: Vec<(String, String)> = query.build_query_as().fetch_all(pool).await?;
+            Ok(values.into_iter().collect())
+        }
+
+        let archive = latest_verification(&self.pool, &ids, "archive_verification").await?;
+        let restore = latest_verification(&self.pool, &ids, "restore_verification").await?;
+
+        let mut latest_by_agent: HashMap<String, RunRow> = latest
+            .into_iter()
+            .map(|row| (row.agent_id.clone(), row))
+            .collect();
+        let mut completed_by_agent: HashMap<String, RunRow> = last_completed
+            .into_iter()
+            .map(|row| (row.agent_id.clone(), row))
+            .collect();
+
+        let mut summaries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let latest_run = latest_by_agent.remove(&row.id).map(RunSummary::from);
+            let last_completed_run = completed_by_agent.remove(&row.id).map(RunSummary::from);
+            let health = runs::health_for(
+                row.enabled != 0,
+                &row.created_at,
+                latest_run.as_ref(),
+                last_completed_run.as_ref(),
+                now_ms,
+            );
+            let last_error_code = latest_run.as_ref().and_then(|run| run.error_code.clone());
+
+            summaries.push(AgentSummary {
+                id: row.id.clone(),
+                name: row.name.clone(),
+                monitor_id: row.monitor_id,
+                enabled: row.enabled != 0,
+                credential_active: row.credential_active != 0,
+                interval_seconds: row.interval_seconds,
+                retention_count: row.retention_count,
+                created_at: row.created_at.clone(),
+                health: health.to_string(),
+                last_error_code,
+                latest_run,
+                last_completed_run,
+                latest_archive_verification: runs::parse_verification(
+                    archive.get(&row.id).map(String::as_str),
+                ),
+                latest_restore_verification: runs::parse_verification(
+                    restore.get(&row.id).map(String::as_str),
+                ),
+                reported_version: row.reported_version.clone(),
+                version_reported_at: row.version_reported_at.clone(),
+                update_status: row.update_status.clone(),
+            });
+        }
+        Ok(summaries)
     }
 }
 

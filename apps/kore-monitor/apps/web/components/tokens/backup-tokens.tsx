@@ -3,7 +3,6 @@
 import {
     Badge,
     EmptyState,
-    InlineMessage,
     SectionHeader,
     Table,
     TableBody,
@@ -16,34 +15,23 @@ import {
 } from "@qarasky/kore-ui";
 import { DatabaseBackup } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 
 import { useBoardData } from "@/components/board/board-data";
-import { fetchAllBackupAgents } from "@/lib/monitors-api";
-import type { BackupAgentSummary } from "@/lib/monitor-types";
 
 /**
  * Every backup agent's token state. Tokens are rotated and revoked on the
  * agent's own page, where the new value is shown once; this list says which
  * agents hold a live token and links there.
+ *
+ * The agents come from the board's one listing (loaded with the roster,
+ * refreshed on `backups` events) instead of a fresh read every time this tab
+ * is opened.
  */
 export function BackupTokens() {
-    const { monitors } = useBoardData();
-    const [agents, setAgents] = useState<BackupAgentSummary[] | null>(null);
-    const [error, setError] = useState<string | null>(null);
+    const { monitors, backups, ready } = useBoardData();
     const names = useMemo(() => new Map(monitors.map((m) => [m.id, m.name])), [monitors]);
-
-    useEffect(() => {
-        const abort = new AbortController();
-        fetchAllBackupAgents(abort.signal)
-            .then((list) => setAgents([...list].sort((a, b) => a.name.localeCompare(b.name))))
-            .catch((e: unknown) => {
-                if (!abort.signal.aborted) {
-                    setError(e instanceof Error ? e.message : "Couldn't load the backup agents. Reload the page.");
-                }
-            });
-        return () => abort.abort();
-    }, []);
+    const agents = useMemo(() => [...backups].sort((a, b) => a.name.localeCompare(b.name)), [backups]);
 
     return (
         <section aria-labelledby="backup-tokens" className="flex flex-col">
@@ -51,8 +39,7 @@ export function BackupTokens() {
                 title={<span id="backup-tokens">Backup agent tokens</span>}
                 description="One per backup agent. Rotate or revoke a token on the agent's page under Backups."
             />
-            {error ? <InlineMessage className="mb-3">{error}</InlineMessage> : null}
-            {agents !== null && agents.length === 0 ? (
+            {ready && agents.length === 0 ? (
                 <EmptyState
                     icon={<DatabaseBackup />}
                     title="No backup agents yet"
@@ -68,7 +55,7 @@ export function BackupTokens() {
                         </TableRow>
                     </TableHeader>
                     <TableBody>
-                        {agents === null ? (
+                        {!ready ? (
                             <TableEmpty colSpan={3}>Loading…</TableEmpty>
                         ) : (
                             agents.map((agent) => (

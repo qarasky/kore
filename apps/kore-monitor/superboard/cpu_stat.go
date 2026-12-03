@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,11 +44,28 @@ type cpuCounter struct {
 // user/nice/system/idle must be present; anything less is corrupt.
 func parseProcStatContent(content string) (cpuCounter, []cpuCounter, error) {
 	var total cpuCounter
-	var perCore []cpuCounter
+	// Pre-size from the machine's logical CPU count; it is only a hint and
+	// the parser handles any number the kernel reports.
+	perCore := make([]cpuCounter, 0, runtime.NumCPU())
 	var perCoreIdx []int
+	ascending := true
+	lastIdx := -1
 	foundTotal := false
 
 	for _, line := range strings.Split(content, "\n") {
+		// Check the prefix before splitting: /proc/stat is mostly the
+		// enormous "intr" line followed by dozens of other non-cpu lines,
+		// and Fields allocated a slice for every one of them on the 1 Hz
+		// path.
+		if !strings.HasPrefix(line, "cpu") {
+			// The cpu block is contiguous and comes first: once the
+			// aggregate line has been seen, the rest of the file is not
+			// worth scanning.
+			if foundTotal {
+				break
+			}
+			continue
+		}
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
 			continue
@@ -73,19 +91,18 @@ func parseProcStatContent(content string) (cpuCounter, []cpuCounter, error) {
 			return cpuCounter{}, nil, fmt.Errorf("proc stat %q has %d fields, want at least 4 counters", name, len(fields)-1)
 		}
 
-		nums := make([]uint64, 0, 10)
-		for _, s := range fields[1:] {
-			if len(nums) >= 10 {
+		// Ten counters, zero-filled so a short line means missing trailing
+		// fields are zero. A stack array keeps the hot path allocation-free.
+		var nums [10]uint64
+		for i, s := range fields[1:] {
+			if i >= len(nums) {
 				break
 			}
 			v, err := strconv.ParseUint(s, 10, 64)
 			if err != nil {
 				return cpuCounter{}, nil, fmt.Errorf("proc stat %q: %w", name, err)
 			}
-			nums = append(nums, v)
-		}
-		for len(nums) < 10 {
-			nums = append(nums, 0)
+			nums[i] = v
 		}
 		user, nice, system, idle, iowait, irq, softirq, steal := nums[0], nums[1], nums[2], nums[3], nums[4], nums[5], nums[6], nums[7]
 		// guest/guestNice (nums[8], nums[9]) are deliberately excluded:
@@ -100,17 +117,21 @@ func parseProcStatContent(content string) (cpuCounter, []cpuCounter, error) {
 		} else if isCore {
 			perCore = append(perCore, c)
 			perCoreIdx = append(perCoreIdx, coreIdx)
+			if coreIdx <= lastIdx {
+				ascending = false
+			}
+			lastIdx = coreIdx
 		}
-		_ = coreIdx
 	}
 
 	if !foundTotal {
 		return cpuCounter{}, nil, fmt.Errorf("proc stat has no aggregate cpu line")
 	}
 
-	// Order per-core counters by logical index; /proc/stat is ordered but
-	// sorting makes the contract explicit and hotplug gaps harmless.
-	if len(perCore) > 1 {
+	// /proc/stat lists cores in index order, so the sort only runs after a
+	// hotplug/reorder surprise. It makes the index contract explicit and
+	// gaps harmless; the common path skips the pair allocation entirely.
+	if !ascending && len(perCore) > 1 {
 		type pair struct {
 			idx int
 			c   cpuCounter
@@ -199,11 +220,21 @@ func snapshotCPUCounters() (*CPUCounters, error) {
 		return nil, err
 	}
 	stats.recordCollectorRecovered("cpu")
+	return cpuCountersSnapshot(total, perCore), nil
+}
+
+// cpuCountersSnapshot builds the payload form from counters the caller
+// already read, so the live path does not re-read /proc/stat for the snapshot
+// it also uses for the rolling average.
+func cpuCountersSnapshot(total cpuCounter, perCore []cpuCounter) *CPUCounters {
 	out := &CPUCounters{Total: total.total, Idle: total.idle}
-	for _, c := range perCore {
-		out.PerCore = append(out.PerCore, CPUCounter{Total: c.total, Idle: c.idle})
+	if len(perCore) > 0 {
+		out.PerCore = make([]CPUCounter, len(perCore))
+		for i, c := range perCore {
+			out.PerCore[i] = CPUCounter{Total: c.total, Idle: c.idle}
+		}
 	}
-	return out, nil
+	return out
 }
 
 // cpuPercent converts a pair of cumulative readings into 0-100% utilization:

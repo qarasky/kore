@@ -51,6 +51,29 @@ describe("monitor API calls in the browser", () => {
         ]);
     });
 
+    it("fetches the remaining roster pages together when the count is known", async () => {
+        const page = (pageNumber: number, ids: number[], totalPages: number) => ({
+            ok: true,
+            count: ids.length,
+            monitors: ids.map((id) => ({ id })),
+            pagination: {
+                page: pageNumber,
+                perPage: 200,
+                total: totalPages * 2,
+                totalPages,
+                hasMore: pageNumber < totalPages,
+            },
+        });
+        const calls = stubFetch(page(1, [1, 2], 3), page(2, [3], 3), page(3, [4], 3));
+        const monitors = await fetchAllMonitors();
+        expect(monitors.map((m) => m.id)).toEqual([1, 2, 3, 4]);
+        expect(calls.map((c) => c.url)).toEqual([
+            "/api/v1/monitors?page=1&perPage=200",
+            "/api/v1/monitors?page=2&perPage=200",
+            "/api/v1/monitors?page=3&perPage=200",
+        ]);
+    });
+
     it("lists notifications as summaries", async () => {
         stubFetch({
             ok: true,

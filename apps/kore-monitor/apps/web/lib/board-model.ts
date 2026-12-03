@@ -187,7 +187,12 @@ export function buildBoard(monitors: MonitorSummary[], options: BoardOptions): B
     const looseMonitors: MonitorSummary[] = [];
     for (const monitor of monitors) {
         if (monitor.parent != null && groupIds.has(monitor.parent) && monitor.parent !== monitor.id) {
-            childrenOf.set(monitor.parent, [...(childrenOf.get(monitor.parent) ?? []), monitor]);
+            const siblings = childrenOf.get(monitor.parent);
+            if (siblings) {
+                siblings.push(monitor);
+            } else {
+                childrenOf.set(monitor.parent, [monitor]);
+            }
         } else if (monitor.type === "group") {
             rootGroups.push(monitor);
         } else {

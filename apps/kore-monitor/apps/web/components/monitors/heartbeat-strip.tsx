@@ -1,7 +1,7 @@
 "use client";
 
 import { PointTooltip } from "@qarasky/kore-ui";
-import { memo, useId, useState } from "react";
+import { memo, useId, useMemo, useState } from "react";
 
 import { bucketRange, bucketSummary } from "@/lib/board-format";
 import { bucketInfo, type Strip, type StripBucket } from "@/lib/heartbeat-strip";
@@ -34,24 +34,44 @@ function describe(strip: Strip, name: string): string {
     return `${name}, last 24 hours: ${failed} failed check${failed === 1 ? "" : "s"}, worst status ${worst}`;
 }
 
+/**
+ * The 48 cells, split out so moving the pointer over the strip re-renders the
+ * tooltip alone: the cells only change when the strip (or the calm flag) does.
+ */
+const StripCells = memo(function StripCells({ strip, calm }: { strip: Strip; calm: boolean }) {
+    const last = strip.cells.length - 1;
+    return (
+        <>
+            {strip.cells.slice(0, last).map((cell, index) => (
+                <span key={index} className="strip-cell" data-s={cellKey(cell)} />
+            ))}
+            {/* The newest cell fades in once when a live beat changes it; never on a resnapshot (fresh stays 0). */}
+            <span
+                key={strip.fresh}
+                className="strip-cell"
+                data-s={cellKey(strip.cells[last])}
+                data-fresh={(strip.fresh > 0 && !calm) || undefined}
+            />
+        </>
+    );
+});
+
 /** The hovered bucket's time range, check count and failures, next to the pointer. */
 function StripTooltip({
     id,
     strip,
     hover,
-    now,
 }: {
     id: string;
     strip: Strip;
     hover: { index: number; x: number; y: number } | null;
-    now: number;
 }) {
     const info = hover ? bucketInfo(strip, hover.index) : null;
     return (
         <PointTooltip id={id} point={hover && info ? hover : null}>
             {info ? (
                 <>
-                    <div className="text-muted tabular-nums">{bucketRange(info, now)}</div>
+                    <div className="text-muted tabular-nums">{bucketRange(info, Date.now())}</div>
                     <div className="mt-0.5 font-medium">{bucketSummary(info)}</div>
                 </>
             ) : null}
@@ -67,16 +87,15 @@ function StripTooltip({
 export const HeartbeatStrip = memo(function HeartbeatStrip({
     strip,
     name,
-    now,
     calm,
 }: {
     strip: Strip | undefined;
     name: string;
-    now: number;
     calm: boolean;
 }) {
     const [hover, setHover] = useState<{ index: number; x: number; y: number } | null>(null);
     const tooltipId = useId();
+    const label = useMemo(() => (strip ? describe(strip, name) : ""), [strip, name]);
     if (!strip) {
         return <div className="board-strip board-strip-cell" aria-hidden />;
     }
@@ -85,7 +104,7 @@ export const HeartbeatStrip = memo(function HeartbeatStrip({
         <div
             className="board-strip board-strip-cell"
             role="img"
-            aria-label={describe(strip, name)}
+            aria-label={label}
             aria-describedby={hover ? tooltipId : undefined}
             onPointerMove={(event) => {
                 const rect = event.currentTarget.getBoundingClientRect();
@@ -97,17 +116,8 @@ export const HeartbeatStrip = memo(function HeartbeatStrip({
             }}
             onPointerLeave={() => setHover(null)}
         >
-            {strip.cells.slice(0, last).map((cell, index) => (
-                <span key={index} className="strip-cell" data-s={cellKey(cell)} />
-            ))}
-            {/* The newest cell fades in once when a live beat changes it; never on a resnapshot (fresh stays 0). */}
-            <span
-                key={strip.fresh}
-                className="strip-cell"
-                data-s={cellKey(strip.cells[last])}
-                data-fresh={(strip.fresh > 0 && !calm) || undefined}
-            />
-            <StripTooltip id={tooltipId} strip={strip} hover={hover} now={now} />
+            <StripCells strip={strip} calm={calm} />
+            <StripTooltip id={tooltipId} strip={strip} hover={hover} />
         </div>
     );
 });

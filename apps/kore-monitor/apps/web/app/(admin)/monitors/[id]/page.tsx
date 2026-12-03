@@ -5,7 +5,8 @@ import { MonitorDetail } from "@/components/monitors/monitor-detail";
 import { PageBody, PageHeader } from "@qarasky/kore-ui";
 import { isApiError } from "@/lib/api";
 import { monitorHeader } from "@/lib/monitor-crumbs";
-import { BEAT_LIMIT, fetchAllMonitors, fetchHeartbeats, fetchMonitor } from "@/lib/monitors-api";
+import { BEAT_LIMIT, fetchHeartbeats, fetchMonitor } from "@/lib/monitors-api";
+import { getServerMonitors } from "@/lib/monitors-server";
 
 export const metadata: Metadata = { title: "Monitor · KoreMonitor" };
 
@@ -20,7 +21,7 @@ export default async function MonitorPage({ params }: { params: Promise<{ id: st
         const [{ monitor }, log, roster] = await Promise.all([
             fetchMonitor(id),
             fetchHeartbeats(id, BEAT_LIMIT),
-            fetchAllMonitors(),
+            getServerMonitors(),
         ]);
         return (
             <>

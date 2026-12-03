@@ -21,7 +21,7 @@ import { useAttentionCount } from "@/components/attention/attention-list";
 import { openCommandPalette } from "@/components/command-palette";
 import { KORE_APP, SIDEBAR_COOKIE } from "@/lib/kore";
 import { type Me, displayName } from "@/lib/me";
-import { NAV_SECTIONS, activeSection } from "@/lib/nav";
+import { NAV_SECTIONS, activeSection, type NavSection } from "@/lib/nav";
 import { SIGN_IN_PATH } from "@/lib/session";
 import { type SignInMethods, endSession } from "@/lib/sso";
 
@@ -34,6 +34,41 @@ function AttentionIcon({ icon, count, collapsed }: { icon: React.ReactNode; coun
                 <span className="absolute -top-1 -right-1 size-2 rounded-full bg-status-down ring-2 ring-bg" />
             ) : null}
         </span>
+    );
+}
+
+/**
+ * The Attention nav entry. It is its own component because its badge follows
+ * the live roster: split out, a heartbeat batch re-renders this one link
+ * instead of the whole shell (sidebar, top bar, children).
+ */
+function AttentionNavItem({
+    section,
+    active,
+    collapsed,
+}: {
+    section: NavSection;
+    active: boolean;
+    collapsed: boolean;
+}) {
+    const count = useAttentionCount();
+    const Icon = section.icon;
+    return (
+        <SidebarItem
+            href={section.href}
+            active={active}
+            icon={<AttentionIcon icon={<Icon />} count={count} collapsed={collapsed} />}
+            trailing={
+                count > 0 ? (
+                    <span className="font-medium text-status-down tabular-nums" aria-label={`${count} need attention`}>
+                        {count}
+                    </span>
+                ) : undefined
+            }
+            tooltip={count > 0 ? `${section.label} · ${count}` : section.label}
+        >
+            {section.label}
+        </SidebarItem>
     );
 }
 
@@ -58,7 +93,6 @@ export function AdminShell({
     const pathname = usePathname();
     const router = useRouter();
     const active = activeSection(pathname);
-    const attention = useAttentionCount();
     const [collapsed, setCollapsedState] = useState(defaultCollapsed);
     const [appearanceOpen, setAppearanceOpen] = useState(false);
 
@@ -121,9 +155,17 @@ export function AdminShell({
                 <Sidebar>
                     <SidebarNav label="Sections">
                         {NAV_SECTIONS.map((section) => {
+                            if (section.id === "attention") {
+                                return (
+                                    <AttentionNavItem
+                                        key={section.id}
+                                        section={section}
+                                        active={section.id === active}
+                                        collapsed={collapsed}
+                                    />
+                                );
+                            }
                             const Icon = section.icon;
-                            const isAttention = section.id === "attention";
-                            const count = isAttention ? attention : 0;
                             return (
                                 <SidebarItem
                                     key={section.id}
@@ -131,24 +173,8 @@ export function AdminShell({
                                     LinkComponent={section.external ? PlainLink : undefined}
                                     href={section.href}
                                     active={section.id === active}
-                                    icon={
-                                        isAttention ? (
-                                            <AttentionIcon icon={<Icon />} count={count} collapsed={collapsed} />
-                                        ) : (
-                                            <Icon />
-                                        )
-                                    }
-                                    trailing={
-                                        count > 0 ? (
-                                            <span
-                                                className="font-medium text-status-down tabular-nums"
-                                                aria-label={`${count} need attention`}
-                                            >
-                                                {count}
-                                            </span>
-                                        ) : undefined
-                                    }
-                                    tooltip={count > 0 ? `${section.label} · ${count}` : section.label}
+                                    icon={<Icon />}
+                                    tooltip={section.label}
                                 >
                                     {section.label}
                                 </SidebarItem>

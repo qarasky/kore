@@ -6,8 +6,6 @@ import (
 	"log"
 	"sync"
 	"time"
-
-	"github.com/shirou/gopsutil/v4/mem"
 )
 
 type liveCollector struct {
@@ -87,23 +85,6 @@ func refreshLoop(ctx context.Context, interval time.Duration, name string, colle
 	}
 }
 
-// cpuRefreshLoop ticks every interval without an immediate first run: the
-// collector primes its counters at startup, and the first refresh 30s later
-// covers a full 30s of elapsed CPU time. An immediate run would diff two
-// back-to-back reads and report a meaningless milliseconds-wide spike.
-func cpuRefreshLoop(ctx context.Context, interval time.Duration, collect func()) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			runCollector("cpu", collect)
-		}
-	}
-}
-
 func newLiveCollector(ctx context.Context) (*liveCollector, error) {
 	h, err := collectHost()
 	if err != nil {
@@ -130,7 +111,6 @@ func newLiveCollector(ctx context.Context) (*liveCollector, error) {
 	} else {
 		log.Printf("warning: initial cpu sample unavailable: %v", err)
 	}
-	go cpuRefreshLoop(ctx, cpuSampleInterval, c.refreshCPU)
 	go refreshLoop(ctx, 30*time.Second, "disk", func() {
 		disks, err := collectDisk()
 		if err != nil {
@@ -144,7 +124,9 @@ func newLiveCollector(ctx context.Context) (*liveCollector, error) {
 		c.mu.Unlock()
 	})
 	go refreshLoop(ctx, 30*time.Second, "temp", func() {
-		cpuTemp, memTemp := collectTemp(cpuSensorKeys), collectTemp(memSensorKeys)
+		// One sysfs scan serves both sensors: reading every hwmon file
+		// twice per tick was the expensive part of this collector.
+		cpuTemp, memTemp := collectTemps()
 		c.mu.Lock()
 		c.cpuTemp, c.memTemp = cpuTemp, memTemp
 		c.mu.Unlock()
@@ -196,6 +178,11 @@ func newLiveCollector(ctx context.Context) (*liveCollector, error) {
 // refreshCPU recomputes the cached 30s average from cumulative counters.
 // It covers exactly the wall time since the previous refresh, so the number
 // is the interval mean even when ticks drift by seconds.
+//
+// The live path no longer runs this on a goroutine: sample() already reads
+// the counters for the payload snapshot and hands them to
+// refreshCPUFromCounters, so the 30s average costs no extra /proc read and no
+// extra wakeup.
 func (c *liveCollector) refreshCPU() {
 	total, perCore, err := readCPUCounters()
 	if err != nil {
@@ -203,31 +190,36 @@ func (c *liveCollector) refreshCPU() {
 		return
 	}
 	collectorLog.ok("cpu", "cpu: recovered")
-	now := time.Now()
+	c.refreshCPUFromCounters(total, perCore, time.Now())
+}
+
+// refreshCPUFromCounters updates the cached 30s average when a full sampling
+// interval has elapsed since the counters it was computed from. The elapsed
+// wall time is the measurement window, so a late or early tick still yields
+// the interval mean.
+func (c *liveCollector) refreshCPUFromCounters(total cpuCounter, perCore []cpuCounter, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.cpuReady || c.cpuPrevTime.IsZero() {
-		// First refresh after a startup where the quick initial sample
-		// failed: the prime is already ~30s old, so average from it
-		// instead of discarding a full interval of CPU time.
-		if !c.cpuPrevTime.IsZero() && now.Sub(c.cpuPrevTime) >= 5*time.Second {
-			percent := cpuPercent(c.cpuPrevTotal, total)
-			perCorePct := perCorePercents(c.cpuPrevPerCore, perCore)
-			if len(perCorePct) == 0 {
-				perCorePct = []float64{percent}
-			}
-			c.cpu = CPU{Percent: percent, Cores: len(perCorePct), PerCore: perCorePct, Temp: c.cpuTemp}
-		}
-		c.cpuPrevTotal, c.cpuPrevPerCore, c.cpuPrevTime, c.cpuReady = total, perCore, now, true
+
+	if c.cpuPrevTime.IsZero() {
+		c.cpuPrevTotal, c.cpuPrevPerCore, c.cpuPrevTime = total, perCore, now
 		return
 	}
+	elapsed := now.Sub(c.cpuPrevTime)
+	if elapsed < cpuSampleInterval {
+		return
+	}
+
+	// The first average after a startup where the quick initial sample
+	// failed uses the primed counters from ~30s ago, so a full interval of
+	// CPU time is not discarded.
 	percent := cpuPercent(c.cpuPrevTotal, total)
 	perCorePct := perCorePercents(c.cpuPrevPerCore, perCore)
 	if len(perCorePct) == 0 {
 		perCorePct = []float64{percent}
 	}
-	c.cpu = CPU{Percent: percent, Cores: len(perCorePct), PerCore: perCorePct, Temp: c.cpuTemp}
-	c.cpuPrevTotal, c.cpuPrevPerCore, c.cpuPrevTime = total, perCore, now
+	c.cpu = CPU{Percent: percent, Cores: len(perCorePct), PerCore: perCorePct}
+	c.cpuPrevTotal, c.cpuPrevPerCore, c.cpuPrevTime, c.cpuReady = total, perCore, now, true
 }
 
 // cachedCPU returns the current 30s average when one exists.
@@ -282,15 +274,21 @@ func (c *liveCollector) sample() (*Payload, error) {
 		cpuVal = CPU{Percent: percent, Cores: cores, PerCore: perCore, Temp: temp}
 	}
 	// Raw cumulative counters ride every push: the server derives its own
-	// windowed percentages from consecutive snapshots. Omitted when the
-	// read fails, and the server falls back to the compat percent above.
-	if counters, err := snapshotCPUCounters(); err == nil {
-		cpuVal.Counters = counters
-		if n := len(counters.PerCore); n > 0 {
+	// windowed percentages from consecutive snapshots. The same read feeds
+	// the cached 30s average, so there is no second /proc/stat read and no
+	// separate refresh goroutine. Omitted when the read fails, and the
+	// server falls back to the compat percent above.
+	if total, perCore, err := readCPUCounters(); err == nil {
+		stats.recordCollectorRecovered("cpu")
+		cpuVal.Counters = cpuCountersSnapshot(total, perCore)
+		if n := len(cpuVal.Counters.PerCore); n > 0 {
 			cpuVal.Cores = n
 		}
+		c.refreshCPUFromCounters(total, perCore, time.Now())
+	} else {
+		stats.recordCollectorError("cpu")
 	}
-	vm, err := mem.VirtualMemory()
+	memory, err := readVirtualMemory()
 	if err != nil {
 		return nil, fmt.Errorf("memory: %w", err)
 	}
@@ -301,9 +299,10 @@ func (c *liveCollector) sample() (*Payload, error) {
 	// Temp rides along from the slow sensor worker; the cached average
 	// deliberately does not carry its own copy.
 	cpuVal.Temp = c.cpuTemp
+	memory.Temp = c.memTemp
 	payload := &Payload{V: payloadVersion, Host: h,
 		CPU:  cpuVal,
-		Mem:  Mem{Total: vm.Total, Used: vm.Used, Percent: vm.UsedPercent, Temp: c.memTemp},
+		Mem:  memory,
 		Disk: c.disk, GPU: c.gpu, Docker: c.docker, DockerError: c.dockerError, DockerAt: c.dockerAt,
 		Updates: c.updates, Agent: agentInfoSnapshot(),
 		Load: collectLoad(), Net: collectNet(), DiskIO: collectDiskIO(),

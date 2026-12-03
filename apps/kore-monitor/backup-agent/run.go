@@ -587,7 +587,7 @@ func hashFile(path string) (int64, string, error) {
 	}
 	defer file.Close()
 	hasher := sha256.New()
-	size, err := io.Copy(hasher, file)
+	size, err := io.CopyBuffer(hasher, file, make([]byte, ioBufferBytes))
 	if err != nil {
 		return 0, "", err
 	}

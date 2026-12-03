@@ -112,7 +112,7 @@ The desk board (`/superboard`) card:
 ```
 ┌───────────────────────────────────────────────────────────────┐
 │ ⬢ web-01 ↗                            ● Host up               │
-│   uptime 11d · agent 1.8.3 · backup 0.3.5   Updated 2s ago    │
+│   uptime 11d · agent 1.8.4 · backup 0.3.5   Updated 2s ago    │
 │                                portal: last backup 3h ago     │
 │                                harbor: last backup 2h ago     │
 │                                                               │

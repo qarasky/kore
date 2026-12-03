@@ -19,7 +19,6 @@ import (
 
 	"filippo.io/age"
 	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
@@ -54,18 +53,14 @@ func loadGarageEnv(t *testing.T) garageEnv {
 
 func (e garageEnv) client(t *testing.T) *s3.Client {
 	t.Helper()
-	cfg, err := awsconfig.LoadDefaultConfig(context.Background(),
-		awsconfig.WithRegion(e.region),
-		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(e.accessKey, e.secretKey, "")),
-		awsconfig.WithRequestChecksumCalculation(aws.RequestChecksumCalculationWhenRequired),
-		awsconfig.WithResponseChecksumValidation(aws.ResponseChecksumValidationWhenRequired),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s3.NewFromConfig(cfg, func(options *s3.Options) {
-		options.BaseEndpoint = aws.String(e.endpoint)
-		options.UsePathStyle = true
+	return s3.New(s3.Options{
+		Region:       e.region,
+		Credentials:  credentials.NewStaticCredentialsProvider(e.accessKey, e.secretKey, ""),
+		BaseEndpoint: aws.String(e.endpoint),
+		UsePathStyle: true,
+		// The agent uses the same checksum mode against Garage.
+		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
 	})
 }
 

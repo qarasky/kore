@@ -47,7 +47,44 @@ type telemetry struct {
 	// repeat failures count once per episode instead of once per tick.
 	collectorMu      sync.Mutex
 	collectorFailing map[string]bool
+	// collectorFailingBits mirrors the map for the healthy path:
+	// recordCollectorRecovered runs every tick per collector, and checking
+	// one atomic word lets it return without the mutex when nothing is
+	// failing (which is almost always).
+	collectorFailingBits atomic.Uint64
 }
+
+// collectorErrorCounter ties one collector name to its bit in
+// collectorFailingBits and its cumulative episode counter. A static table
+// replaces the switch in the failure path and the map literal
+// agentInfoSnapshot used to build on every 1 Hz push.
+type collectorErrorCounter struct {
+	name  string
+	bit   uint64
+	count *atomic.Uint64
+}
+
+var collectorErrorCounters = [...]collectorErrorCounter{
+	{"cpu", 1 << 0, &stats.cpuErrors},
+	{"disk", 1 << 1, &stats.diskErrors},
+	{"diskio", 1 << 2, &stats.diskioErrors},
+	{"docker", 1 << 3, &stats.dockerErrors},
+	{"gpu", 1 << 4, &stats.gpuErrors},
+	{"load", 1 << 5, &stats.loadErrors},
+	{"net", 1 << 6, &stats.netErrors},
+	{"push", 1 << 7, &stats.pushErrors},
+	{"sample", 1 << 8, &stats.sampleErrors},
+	{"smart", 1 << 9, &stats.smartErrors},
+	{"updates", 1 << 10, &stats.updatesErrors},
+}
+
+var collectorByName = func() map[string]*collectorErrorCounter {
+	m := make(map[string]*collectorErrorCounter, len(collectorErrorCounters))
+	for i := range collectorErrorCounters {
+		m[collectorErrorCounters[i].name] = &collectorErrorCounters[i]
+	}
+	return m
+}()
 
 // stats is the process-wide self-report. Package-level on purpose: the
 // collector functions are package functions, not methods on liveCollector.
@@ -97,6 +134,11 @@ func (t *telemetry) recordPushOk() {
 // The names are fixed so the payload map stays small and the board can label
 // them.
 func (t *telemetry) recordCollectorError(name string) {
+	entry, ok := collectorByName[name]
+	if !ok {
+		return
+	}
+
 	t.collectorMu.Lock()
 	if t.collectorFailing == nil {
 		t.collectorFailing = make(map[string]bool)
@@ -106,46 +148,34 @@ func (t *telemetry) recordCollectorError(name string) {
 		return
 	}
 	t.collectorFailing[name] = true
+	// Set the bit before releasing the mutex: recovery checks it without
+	// the lock, and must never miss an episode the map already records.
+	t.collectorFailingBits.Or(entry.bit)
 	t.collectorMu.Unlock()
 
-	switch name {
-	case "cpu":
-		t.cpuErrors.Add(1)
-	case "gpu":
-		t.gpuErrors.Add(1)
-	case "disk":
-		t.diskErrors.Add(1)
-	case "docker":
-		t.dockerErrors.Add(1)
-	case "updates":
-		t.updatesErrors.Add(1)
-	case "load":
-		t.loadErrors.Add(1)
-	case "net":
-		t.netErrors.Add(1)
-	case "diskio":
-		t.diskioErrors.Add(1)
-	case "smart":
-		t.smartErrors.Add(1)
-	case "sample":
-		t.sampleErrors.Add(1)
-	case "push":
-		t.pushErrors.Add(1)
-	}
+	entry.count.Add(1)
 }
 
 // recordCollectorRecovered marks a collector healthy again, so its next
-// failure counts as a new episode. Collectors call it on their success path.
+// failure counts as a new episode. Collectors call it on their success path
+// every tick, so the common case (not failing) is one atomic load and no
+// lock.
 func (t *telemetry) recordCollectorRecovered(name string) {
+	entry, ok := collectorByName[name]
+	if !ok {
+		return
+	}
+	if t.collectorFailingBits.Load()&entry.bit == 0 {
+		return
+	}
+
 	t.collectorMu.Lock()
 	if t.collectorFailing != nil {
 		delete(t.collectorFailing, name)
 	}
+	t.collectorFailingBits.And(^entry.bit)
 	t.collectorMu.Unlock()
 }
-
-// collectorErrorNames is the stable, sorted order of collector keys.
-var collectorErrorNames = []string{"cpu", "disk", "diskio", "docker", "gpu", "load", "net", "push", "sample", "smart", "updates"}
 
 // agentInfoSnapshot assembles the self-report that rides every payload.
 // Only nonzero collector counters are included, so a healthy agent's block
@@ -162,28 +192,19 @@ func agentInfoSnapshot() *AgentInfo {
 	}
 	info.ClockSkewSeconds = clock.reportSeconds()
 
-	counters := map[string]uint64{
-		"cpu":     stats.cpuErrors.Load(),
-		"disk":    stats.diskErrors.Load(),
-		"diskio":  stats.diskioErrors.Load(),
-		"docker":  stats.dockerErrors.Load(),
-		"gpu":     stats.gpuErrors.Load(),
-		"load":    stats.loadErrors.Load(),
-		"net":     stats.netErrors.Load(),
-		"push":    stats.pushErrors.Load(),
-		"sample":  stats.sampleErrors.Load(),
-		"smart":   stats.smartErrors.Load(),
-		"updates": stats.updatesErrors.Load(),
-	}
-	errors := map[string]uint64{}
-	for _, name := range collectorErrorNames {
-		if counters[name] > 0 {
-			errors[name] = counters[name]
+	// No collector has failed yet: leave the map nil instead of allocating
+	// two maps per 1 Hz push. Only nonzero counters are included, so a
+	// healthy agent's block stays tiny.
+	var errors map[string]uint64
+	for i := range collectorErrorCounters {
+		if v := collectorErrorCounters[i].count.Load(); v > 0 {
+			if errors == nil {
+				errors = make(map[string]uint64, 4)
+			}
+			errors[collectorErrorCounters[i].name] = v
 		}
 	}
-	if len(errors) > 0 {
-		info.CollectorErrors = errors
-	}
+	info.CollectorErrors = errors
 
 	return info
 }

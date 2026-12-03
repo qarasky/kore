@@ -180,7 +180,7 @@ impl Storage {
             }
         }
 
-        let marker = read_marker(&root).map_err(|error| match error.kind() {
+        let marker = read_marker(root).map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => StorageError::Unavailable(
                 "backup storage marker is missing; storage is not provisioned".to_string(),
             ),

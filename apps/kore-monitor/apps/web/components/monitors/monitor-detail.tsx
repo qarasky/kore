@@ -2,7 +2,7 @@
 
 import { ArrowLeft, Maximize2, X } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 
 import {
     Badge,
@@ -20,7 +20,8 @@ import {
     cn,
 } from "@qarasky/kore-ui";
 
-import { useBoardData } from "@/components/board/board-data";
+import { useBoardDataActions } from "@/components/board/board-data";
+import { useClock } from "@/hooks/use-clock";
 import { isApiError } from "@/lib/api";
 import { STATUS_LABEL } from "@/lib/board-format";
 import { statusKeyOf } from "@/lib/board-model";
@@ -63,16 +64,16 @@ function formatTime(value: string): string {
 }
 
 /** One bar per heartbeat, newest on the right; the events table carries the words. */
-function BeatBar({ beats }: { beats: HeartbeatEntry[] }) {
+const BeatBar = memo(function BeatBar({ beats }: { beats: HeartbeatEntry[] }) {
     if (beats.length === 0) {
         return <p className="text-muted text-meta">No history yet.</p>;
     }
     const ordered = [...beats].reverse();
     return (
         <div className="flex flex-wrap items-end gap-[2px]" role="img" aria-label={`${beats.length} recent checks`}>
-            {ordered.map((beat, i) => (
+            {ordered.map((beat) => (
                 <span
-                    key={i}
+                    key={`${beat.time}-${beat.status}`}
                     title={`${formatTime(beat.time)} — ${beatLabel(beat.status)}${beat.ping != null ? ` ${Math.round(beat.ping)}ms` : ""}${beat.msg ? ` — ${beat.msg}` : ""}`}
                     className={cn("w-[3px] rounded-[2px]", BEAT_TONE[beat.status] ?? "bg-status-warn")}
                     style={{ height: beat.status === 0 ? 26 : 18 }}
@@ -80,32 +81,36 @@ function BeatBar({ beats }: { beats: HeartbeatEntry[] }) {
             ))}
         </div>
     );
-}
+});
 
 /** Ping sparkline. Down beats are gaps, so an outage never looks like excellent latency. */
-function PingSparkline({ beats }: { beats: HeartbeatEntry[] }) {
-    const points = [...beats].reverse().filter((b) => b.status === 1 && b.ping != null);
-    if (points.length < 2) {
+const PingSparkline = memo(function PingSparkline({ beats }: { beats: HeartbeatEntry[] }) {
+    const series = useMemo(() => {
+        const points = [...beats].reverse().filter((b) => b.status === 1 && b.ping != null);
+        if (points.length < 2) {
+            return null;
+        }
+        const pings = points.map((b) => b.ping as number);
+        const min = Math.min(...pings);
+        const max = Math.max(...pings);
+        const span = max - min || 1;
+        const path = pings
+            .map((ping, i) => {
+                const x = (i / (pings.length - 1)) * 100;
+                const y = 32 - 3 - ((ping - min) / span) * (32 - 6);
+                return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
+            })
+            .join(" ");
+        return { path, min, max, last: pings[pings.length - 1] };
+    }, [beats]);
+    if (!series) {
         return <p className="text-muted text-meta">Not enough ping data yet.</p>;
     }
-    const width = 100;
-    const height = 32;
-    const pings = points.map((b) => b.ping as number);
-    const min = Math.min(...pings);
-    const max = Math.max(...pings);
-    const span = max - min || 1;
-    const path = pings
-        .map((ping, i) => {
-            const x = (i / (pings.length - 1)) * width;
-            const y = height - 3 - ((ping - min) / span) * (height - 6);
-            return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
-        })
-        .join(" ");
-    const last = pings[pings.length - 1];
+    const { path, min, max, last } = series;
     return (
         <div className="flex items-end gap-3">
             <svg
-                viewBox={`0 0 ${width} ${height}`}
+                viewBox="0 0 100 32"
                 className="h-8 w-40"
                 role="img"
                 aria-label={`Ping trend, latest ${Math.round(last)}ms`}
@@ -128,7 +133,7 @@ function PingSparkline({ beats }: { beats: HeartbeatEntry[] }) {
             </div>
         </div>
     );
-}
+});
 
 function Stat({ label, value }: { label: string; value: string }) {
     return (
@@ -140,6 +145,12 @@ function Stat({ label, value }: { label: string; value: string }) {
 }
 
 const percent = (value: number | null | undefined) => (value == null ? "—" : `${(value * 100).toFixed(1)}%`);
+
+/** "Muted 5m ago", in its own leaf so the page does not re-render to move a clock. */
+function MutedSince({ since }: { since: string | null }) {
+    const now = useClock(30_000);
+    return <>{since ? `Muted ${ageOf(since, now)} ago` : "Muted"}</>;
+}
 
 /**
  * One monitor: state, mute, uptime, recent checks, ping trend, certificate
@@ -165,7 +176,7 @@ export function MonitorDetail({
     /** Show the edit form straight away. */
     startEditing?: boolean;
 }) {
-    const { now, reload: reloadBoard } = useBoardData();
+    const { reload: reloadBoard } = useBoardDataActions();
     const [editing, setEditing] = useState(startEditing);
     const reloadRef = useRef<() => Promise<void>>(async () => undefined);
     const [monitor, setMonitor] = useState<DetailMonitor | null>(initial?.monitor ?? null);
@@ -333,11 +344,11 @@ export function MonitorDetail({
                 <Badge>{monitor.type}</Badge>
                 {covered ? (
                     <span className="text-status-down-muted text-meta">
-                        {ownMute
-                            ? monitor.mute?.mutedAt
-                                ? `Muted ${ageOf(monitor.mute.mutedAt, now)} ago`
-                                : "Muted"
-                            : `Muted with ${mutedWith ?? "…"}`}
+                        {ownMute ? (
+                            <MutedSince since={monitor.mute?.mutedAt ?? null} />
+                        ) : (
+                            `Muted with ${mutedWith ?? "…"}`
+                        )}
                     </span>
                 ) : null}
                 <div className="ml-auto flex items-center gap-1.5">
@@ -403,7 +414,7 @@ export function MonitorDetail({
 }
 
 /** Everything under the header: numbers, recent checks, ping, certificate, events. */
-function MonitorBody({
+const MonitorBody = memo(function MonitorBody({
     monitor,
     beats,
     total,
@@ -483,10 +494,10 @@ function MonitorBody({
                         </TableRow>
                     </TableHeader>
                     <TableBody>
-                        {beats.map((beat, i) => {
+                        {beats.map((beat) => {
                             const key = statusKeyOf({ active: true, status: beat.status });
                             return (
-                                <TableRow key={i} className="h-10">
+                                <TableRow key={`${beat.time}-${beat.status}`} className="h-10">
                                     <TableCell muted className="py-1.5 whitespace-nowrap tabular-nums">
                                         {formatTime(beat.time)}
                                     </TableCell>
@@ -510,4 +521,4 @@ function MonitorBody({
             )}
         </>
     );
-}
+});

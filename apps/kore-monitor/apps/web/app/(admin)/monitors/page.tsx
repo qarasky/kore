@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import { Suspense } from "react";
 
 import { MonitorsBoard } from "@/components/monitors/monitors-board";
-import { NewMonitorButton } from "@/components/monitors/new-monitor-dialog";
+import { NewMonitorButton } from "@/components/monitors/new-monitor-button";
 import { PauseButton } from "@/components/monitors/pause-button";
 import { PageHeader } from "@qarasky/kore-ui";
 import { parseBoardQuery } from "@/lib/board-url";

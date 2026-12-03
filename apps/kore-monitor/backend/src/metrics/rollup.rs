@@ -30,7 +30,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::metrics::history;
 use crate::metrics::{metric_time, sql_time_millis};
@@ -354,21 +354,55 @@ fn mark_due_from_counts(
     }
 }
 
-/// One raw row folded into the running accumulators.
-fn accumulate_row(
-    buckets: &mut HashMap<(i64, i64), Bucket>,
+/// One raw row as the rollup reads it: the scalar columns for new rows, and
+/// the payload only to fold a row written before migration 20.
+#[derive(sqlx::FromRow)]
+struct RawRow {
+    id: i64,
     monitor_id: i64,
-    time: &str,
-    payload: &str,
-) {
-    let Some(ms) = metric_time(time) else {
+    time: String,
+    payload: String,
+    cpu: Option<f64>,
+    ram: Option<f64>,
+    gpu: Option<f64>,
+    vram: Option<f64>,
+}
+
+impl RawRow {
+    /// The row's four readings, without touching the payload when the scalar
+    /// columns are present (a 15-64 KB payload full of Docker inventory).
+    fn readings(&self) -> history::Readings {
+        if self.cpu.is_none() && self.ram.is_none() && self.gpu.is_none() && self.vram.is_none() {
+            return history::readings_from_payload(&self.payload);
+        }
+        let available = self.gpu.is_some() || self.vram.is_some();
+        history::Readings {
+            cpu: self.cpu.and_then(history::percentage_f64),
+            ram: self.ram.and_then(history::percentage_f64),
+            gpu: if available {
+                self.gpu.and_then(history::percentage_f64)
+            } else {
+                None
+            },
+            vram: if available {
+                self.vram.and_then(history::percentage_f64)
+            } else {
+                None
+            },
+        }
+    }
+}
+
+/// One raw row folded into the running accumulators.
+fn accumulate_row(buckets: &mut HashMap<(i64, i64), Bucket>, row: &RawRow) {
+    let Some(ms) = metric_time(&row.time) else {
         return;
     };
     let hour = hour_start(ms);
     let bucket = buckets
-        .entry((monitor_id, hour))
-        .or_insert_with(|| Bucket::new(monitor_id, hour));
-    bucket.add(&history::readings_from_payload(payload));
+        .entry((row.monitor_id, hour))
+        .or_insert_with(|| Bucket::new(row.monitor_id, hour));
+    bucket.add(&row.readings());
 }
 
 /// Fold one chunk of raw rows into per-monitor, per-hour aggregates.
@@ -376,7 +410,17 @@ fn accumulate_row(
 fn aggregate_chunk(rows: &[(i64, String, String)]) -> HashMap<(i64, i64), Bucket> {
     let mut buckets: HashMap<(i64, i64), Bucket> = HashMap::new();
     for (monitor_id, time, payload) in rows {
-        accumulate_row(&mut buckets, *monitor_id, time, payload);
+        let row = RawRow {
+            id: 0,
+            monitor_id: *monitor_id,
+            time: time.clone(),
+            payload: payload.clone(),
+            cpu: None,
+            ram: None,
+            gpu: None,
+            vram: None,
+        };
+        accumulate_row(&mut buckets, &row);
     }
     buckets
 }
@@ -548,60 +592,55 @@ async fn rollup_run<F: AsyncFnOnce()>(
 
         // Keyset pagination on (time, id): each page is bounded, and the
         // accumulators hold one entry per (monitor, hour), never the rows.
+        // Row-value comparison lets SQLite seek straight into
+        // `metrics_raw_time_idx` (time, id, monitor_id) instead of probing
+        // the time equality separately.
         let mut buckets: HashMap<(i64, i64), Bucket> = HashMap::new();
-        let mut cursor: Option<(String, i64)> = None;
+        let mut cursor = (sql_time_lower_bound(window_start), 0_i64);
         loop {
-            let rows: Vec<(i64, i64, String, String)> = match &cursor {
-                Some((time, id)) => {
-                    sqlx::query_as(
-                        "SELECT id, monitor_id, time, payload FROM metrics_raw
-                         WHERE time >= ? AND time < ? AND (time > ? OR (time = ? AND id > ?))
-                         ORDER BY time, id LIMIT ?",
-                    )
-                    .bind(sql_time_lower_bound(window_start))
-                    .bind(sql_time_millis(window_end))
-                    .bind(time)
-                    .bind(time)
-                    .bind(id)
-                    .bind(ROWS_PER_PAGE)
-                    .fetch_all(pool)
-                    .await?
-                }
-                None => {
-                    sqlx::query_as(
-                        "SELECT id, monitor_id, time, payload FROM metrics_raw
-                         WHERE time >= ? AND time < ?
-                         ORDER BY time, id LIMIT ?",
-                    )
-                    .bind(sql_time_lower_bound(window_start))
-                    .bind(sql_time_millis(window_end))
-                    .bind(ROWS_PER_PAGE)
-                    .fetch_all(pool)
-                    .await?
-                }
-            };
+            let rows: Vec<RawRow> = sqlx::query_as(
+                "SELECT id, monitor_id, time,
+                        CASE WHEN cpu IS NULL AND ram IS NULL AND gpu IS NULL AND vram IS NULL
+                             THEN payload ELSE '' END AS payload,
+                        cpu, ram, gpu, vram
+                 FROM metrics_raw
+                 WHERE time >= ? AND time < ? AND (time, id) > (?, ?)
+                 ORDER BY time, id LIMIT ?",
+            )
+            .bind(sql_time_lower_bound(window_start))
+            .bind(sql_time_millis(window_end))
+            .bind(&cursor.0)
+            .bind(cursor.1)
+            .bind(ROWS_PER_PAGE)
+            .fetch_all(pool)
+            .await?;
 
             let page_len = rows.len();
-            for (_, monitor_id, time, payload) in &rows {
-                accumulate_row(&mut buckets, *monitor_id, time, payload);
+            for row in &rows {
+                accumulate_row(&mut buckets, row);
             }
             if page_len < ROWS_PER_PAGE as usize {
                 break;
             }
-            let Some((id, _, time, _)) = rows.last() else {
+            let Some(last) = rows.last() else {
                 break;
             };
-            cursor = Some((time.clone(), *id));
+            cursor = (last.time.clone(), last.id);
         }
 
+        // One transaction per chunk instead of one per bucket: a first run
+        // that folds hundreds of (monitor, hour) pairs otherwise paid a
+        // commit (and an fsync) for every pair.
+        let mut tx = pool.begin().await?;
         for bucket in buckets.into_values() {
             let key = (bucket.monitor_id, bucket.hour);
             if !needs.remove(&key) {
                 continue;
             }
-            store_bucket(pool, &bucket.row()).await?;
+            store_bucket(&mut tx, &bucket.row()).await?;
             result.rolled_up += 1;
         }
+        tx.commit().await?;
     }
 
     mid_run().await;
@@ -633,8 +672,9 @@ async fn rollup_run<F: AsyncFnOnce()>(
     Ok(result)
 }
 
-/// Upsert one bucket; the unique key makes a re-run harmless.
-async fn store_bucket(pool: &SqlitePool, row: &HourlyBucketRow) -> sqlx::Result<()> {
+/// Upsert one bucket; the unique key makes a re-run harmless. Runs inside
+/// the chunk's transaction.
+async fn store_bucket(conn: &mut SqliteConnection, row: &HourlyBucketRow) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO metrics_hourly (
              monitor_id, time,
@@ -666,7 +706,7 @@ async fn store_bucket(pool: &SqlitePool, row: &HourlyBucketRow) -> sqlx::Result<
     .bind(row.vram_max)
     .bind(row.vram_avg)
     .bind(row.samples)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }
@@ -836,6 +876,45 @@ mod tests {
         let next = buckets.get(&(1, hour + 3_600_000)).unwrap();
         assert_eq!(next.row().cpu_avg, Some(90.0));
         assert!(buckets.contains_key(&(2, hour)));
+    }
+
+    #[test]
+    fn scalar_columns_fold_without_reading_the_payload() {
+        let base = 1_800_000_000_000_i64;
+        let row = RawRow {
+            id: 1,
+            monitor_id: 1,
+            time: sql_time_millis(base),
+            // Deliberately unparseable: the columns must be used instead.
+            payload: "not json".to_string(),
+            cpu: Some(10.0),
+            ram: Some(20.0),
+            gpu: Some(30.0),
+            vram: Some(40.0),
+        };
+        let readings = row.readings();
+        assert_eq!(readings.cpu, Some(10.0));
+        assert_eq!(readings.ram, Some(20.0));
+        assert_eq!(readings.gpu, Some(30.0));
+        assert_eq!(readings.vram, Some(40.0));
+
+        // All four NULL: a pre-migration row, folded from its payload.
+        let legacy = RawRow {
+            payload: json!({
+                "cpu": { "percent": 55.0 },
+                "mem": { "percent": 65.0 }
+            })
+            .to_string(),
+            cpu: None,
+            ram: None,
+            gpu: None,
+            vram: None,
+            ..row
+        };
+        let readings = legacy.readings();
+        assert_eq!(readings.cpu, Some(55.0));
+        assert_eq!(readings.ram, Some(65.0));
+        assert!(readings.gpu.is_none());
     }
 
     #[tokio::test]

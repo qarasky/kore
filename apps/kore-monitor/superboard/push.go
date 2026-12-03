@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -17,6 +19,28 @@ type pushClient struct {
 	cfg  *Config
 	// now is the clock behind clock-skew measurement; tests replace it.
 	now func() time.Time
+
+	// pushURL and telemetryURL are built once: the delivery loop pushes once
+	// a second and rebuilding the URL with TrimRight + Sprintf was pure
+	// per-tick garbage.
+	pushURL      string
+	telemetryURL string
+
+	// bodyMu guards the reused encoder and body buffer. One push is in
+	// flight at a time (the delivery loop is serial and `check` is
+	// one-shot), but the mutex keeps the buffer from being reused by a
+	// second caller mid-request.
+	bodyMu sync.Mutex
+	buf    bytes.Buffer
+	gz     *gzip.Writer
+}
+
+// pushEnvelope is the typed body POSTed to /api/push/{token}. A map here
+// allocated a new hash table (and boxed its values) on every 1 Hz push.
+type pushEnvelope struct {
+	Status  string   `json:"status"`
+	Msg     string   `json:"msg"`
+	Metrics *Payload `json:"metrics"`
 }
 
 // defaultPushTimeout bounds a one-shot push (`superboard check`) and is the
@@ -26,12 +50,19 @@ type pushClient struct {
 const defaultPushTimeout = 30 * time.Second
 
 func newPushClient(cfg *Config) *pushClient {
+	server := strings.TrimRight(cfg.ServerURL, "/")
+	base := server + "/api/push/" + cfg.PushToken
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.IdleConnTimeout = 30 * time.Second
+	transport.TLSHandshakeTimeout = 10 * time.Second
 	return &pushClient{
 		// Per-request deadlines come from the context; this is only a
 		// backstop for a caller that forgot one.
-		http: &http.Client{Timeout: 2 * defaultPushTimeout},
-		cfg:  cfg,
-		now:  time.Now,
+		http:         &http.Client{Timeout: 2 * defaultPushTimeout, Transport: transport},
+		cfg:          cfg,
+		now:          time.Now,
+		pushURL:      base,
+		telemetryURL: base + "?telemetry=1",
 	}
 }
 
@@ -69,18 +100,9 @@ func (c *pushClient) pushWithTimeout(payload *Payload, timeout time.Duration) er
 		return fmt.Errorf("refusing plain HTTP to %s (set allow_insecure to override)", server)
 	}
 
-	url := fmt.Sprintf("%s/api/push/%s", server, c.cfg.PushToken)
+	url := c.pushURL
 	if payload.SampleInterval > 0 {
-		url += "?telemetry=1"
-	}
-
-	body, err := json.Marshal(map[string]any{
-		"status":  "up",
-		"msg":     "OK",
-		"metrics": payload,
-	})
-	if err != nil {
-		return fmt.Errorf("encode payload: %w", err)
+		url = c.telemetryURL
 	}
 
 	if timeout <= 0 {
@@ -88,11 +110,36 @@ func (c *pushClient) pushWithTimeout(payload *Payload, timeout time.Duration) er
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+
+	// Encode and gzip into the reused buffer, then build the request from
+	// it. The lock spans Do: the transport reads the body during the round
+	// trip, so the buffer cannot be reset under it.
+	c.bodyMu.Lock()
+	defer c.bodyMu.Unlock()
+
+	c.buf.Reset()
+	if c.gz == nil {
+		var err error
+		c.gz, err = gzip.NewWriterLevel(&c.buf, gzip.BestSpeed)
+		if err != nil {
+			return fmt.Errorf("compress payload: %w", err)
+		}
+	} else {
+		c.gz.Reset(&c.buf)
+	}
+	if err := json.NewEncoder(c.gz).Encode(pushEnvelope{Status: "up", Msg: "OK", Metrics: payload}); err != nil {
+		return fmt.Errorf("encode payload: %w", err)
+	}
+	if err := c.gz.Close(); err != nil {
+		return fmt.Errorf("compress payload: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(c.buf.Bytes()))
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
 
 	sent := c.now()
 	resp, err := c.http.Do(req)
@@ -103,12 +150,22 @@ func (c *pushClient) pushWithTimeout(payload *Payload, timeout time.Duration) er
 	received := c.now()
 	clock.observe(resp.Header.Get("Date"), sent, received)
 
+	// A successful push has nothing to say: drain the response so the
+	// connection can be reused and return without allocating its body as
+	// a string.
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return nil
+	}
+
+	// Errors keep a short snippet for the log, then drain the rest (an
+	// HTML proxy error page is the usual case) up to the same bound so the
+	// keep-alive connection survives it.
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	detail := fmt.Sprintf("%s: %s", resp.Status, strings.TrimSpace(string(respBody)))
 
 	switch {
-	case resp.StatusCode >= 200 && resp.StatusCode < 300:
-		return nil
 	case resp.StatusCode == http.StatusBadRequest, resp.StatusCode == http.StatusRequestEntityTooLarge:
 		return &pushRejectedError{msg: detail}
 	case resp.StatusCode == http.StatusUnauthorized, resp.StatusCode == http.StatusForbidden, resp.StatusCode == http.StatusNotFound:

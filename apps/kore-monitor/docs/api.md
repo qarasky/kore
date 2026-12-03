@@ -418,6 +418,8 @@ active monitor by token in the path; a missing or paused monitor answers `404`.
   `404`), `status` (`up` by default, anything else is `down`).
 - Body (optional JSON): a `metrics` field holding any non-null JSON sample,
   limited to 64 KB; the whole body is limited to 256 KB (`413` beyond that).
+  `Content-Encoding: gzip` is accepted and subject to the same 256 KB cap after
+  decompression (`413` over the cap, `400` on malformed gzip).
 - A legacy POST/GET records a heartbeat, then stores metrics. If the metrics are
   rejected the answer is `400` with "Heartbeat recorded, metrics dropped: ...";
   the heartbeat stands. A non-empty body that is not valid JSON is rejected the

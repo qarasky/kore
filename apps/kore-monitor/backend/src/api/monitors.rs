@@ -151,15 +151,21 @@ const UPTIME_CONCURRENCY: usize = 3;
 
 /// Uptime windows for a page of monitors through the engine's cache.
 ///
-/// Warm entries are memory reads. After a restart every entry is cold and
-/// the engine computes it inline, so the lookups are overlapped in small
-/// batches instead of running one monitor after another (A13).
+/// Warm entries are returned synchronously in one lock (`cached_windows_many`)
+/// so a dashboard resync costs no task spawns; only the cold entries — every
+/// one after a restart — run the 30-day scan, overlapped in small batches
+/// instead of one monitor after another (A13).
 async fn uptime_windows_for(
     engine: &std::sync::Arc<crate::monitors::engine::Engine>,
     ids: &[i64],
 ) -> std::collections::HashMap<i64, crate::heartbeats::UptimeWindows> {
-    let mut out = std::collections::HashMap::with_capacity(ids.len());
-    for chunk in ids.chunks(UPTIME_CONCURRENCY) {
+    let mut out = engine.cached_windows_many(ids);
+    let missing: Vec<i64> = ids
+        .iter()
+        .copied()
+        .filter(|id| !out.contains_key(id))
+        .collect();
+    for chunk in missing.chunks(UPTIME_CONCURRENCY) {
         let handles: Vec<_> = chunk
             .iter()
             .map(|&id| {
@@ -331,12 +337,12 @@ pub async fn mute(
         Some((_, sample)) => Some(sample),
         None => crate::metrics::ingest::load_latest(&state.pool, id)
             .await
-            .map(|(_, sample)| sample),
+            .map(|(_, sample)| std::sync::Arc::new(sample)),
     };
     let mute = match mutes::mute(
         &state.pool,
         id,
-        sample.as_ref(),
+        sample.as_deref(),
         monitor.metric_disk_threshold,
     )
     .await

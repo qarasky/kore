@@ -98,7 +98,7 @@ impl Metrics {
         let (time, metrics) = {
             let cache = self.latest.lock().unwrap();
             let entry = cache.entries.get(&monitor_id)?;
-            (entry.time.clone(), entry.metrics.clone())
+            (entry.time.clone(), Arc::clone(&entry.metrics))
         };
         let peak = self
             .peak
@@ -107,16 +107,25 @@ impl Metrics {
             .current(monitor_id, Utc::now().timestamp_millis());
         Some(json!({
             "time": time,
-            "metrics": metrics,
+            "metrics": metrics.as_ref(),
             "cpuPeak10m": peak,
         }))
     }
 
-    /// The cached sample the alert evaluator reads.
-    pub(crate) fn sample(&self, monitor_id: i64) -> Option<(String, Value)> {
+    /// The cached sample (shared, never deep-cloned) for callers that need
+    /// the whole payload — the mute snapshot today.
+    pub(crate) fn sample(&self, monitor_id: i64) -> Option<(String, Arc<Value>)> {
         let cache = self.latest.lock().unwrap();
         let entry = cache.entries.get(&monitor_id)?;
-        Some((entry.time.clone(), entry.metrics.clone()))
+        Some((entry.time.clone(), Arc::clone(&entry.metrics)))
+    }
+
+    /// The alert-relevant readings, extracted under the cache lock so the
+    /// 60 KB sample is never cloned out to the evaluator.
+    pub(crate) fn sample_readings(&self, monitor_id: i64) -> Option<(String, alerts::Readings)> {
+        let cache = self.latest.lock().unwrap();
+        let entry = cache.entries.get(&monitor_id)?;
+        Some((entry.time.clone(), alerts::readings_from(&entry.metrics)))
     }
 
     /// Threshold alerts at the current wall clock.
@@ -127,7 +136,17 @@ impl Metrics {
 
     /// Fire-and-forget variant for the push route: a broken alert must
     /// never fail an ingest.
+    ///
+    /// A monitor with no metric threshold can never produce an alert. The
+    /// check runs before the `Monitor` clone and the task spawn, so the
+    /// 1 Hz path for the common unthresholded host does neither.
     pub fn evaluate_alerts_async(self: &Arc<Self>, monitor: &Monitor) {
+        if monitor.metric_cpu_threshold.is_none()
+            && monitor.metric_ram_threshold.is_none()
+            && monitor.metric_disk_threshold.is_none()
+        {
+            return;
+        }
         let metrics = Arc::clone(self);
         let monitor = monitor.clone();
         tokio::spawn(async move {
@@ -198,6 +217,9 @@ impl Metrics {
                     Err(error) => tracing::error!("heartbeat prune failed: {error}"),
                 }
                 sleep_until(next_daily_at(Utc::now(), 4, 32)).await;
+                // The daily pass just deleted rows and pruned history; ask
+                // SQLite for the analyses its planner missed.
+                crate::db::optimize(&metrics.pool).await;
             }
         });
         vec![rollups, retention]
@@ -245,13 +267,19 @@ fn next_daily_at(now: DateTime<Utc>, hour: u32, minute: u32) -> DateTime<Utc> {
 
 /// Parse a stored timestamp (SQL or ISO, with or without a zone) into epoch
 /// millis, mirroring the Node `metricTime`.
+///
+/// Stored rows are overwhelmingly the SQL spelling
+/// (`YYYY-MM-DD HH:MM:SS[.fff]`), so that form is parsed in place. The old
+/// implementation allocated a `String` for every timestamp by replacing the
+/// space with `T` before any parse, on every history and rollup row.
 pub fn metric_time(value: &str) -> Option<i64> {
-    let text = value.replace(' ', "T");
-    if let Ok(parsed) = DateTime::parse_from_rfc3339(&text) {
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(value) {
         return Some(parsed.timestamp_millis());
     }
-    let naive = text.trim_end_matches(['Z', 'z']);
-    NaiveDateTime::parse_from_str(naive, "%Y-%m-%dT%H:%M:%S%.f")
+    let naive = value.trim_end_matches(['Z', 'z']);
+    NaiveDateTime::parse_from_str(naive, "%Y-%m-%d %H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(naive, "%Y-%m-%d %H:%M:%S"))
+        .or_else(|_| NaiveDateTime::parse_from_str(naive, "%Y-%m-%dT%H:%M:%S%.f"))
         .or_else(|_| NaiveDateTime::parse_from_str(naive, "%Y-%m-%dT%H:%M:%S"))
         .ok()
         .map(|parsed| parsed.and_utc().timestamp_millis())

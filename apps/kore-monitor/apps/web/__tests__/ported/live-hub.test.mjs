@@ -1,10 +1,33 @@
 import { test } from "vitest";
 import assert from "node:assert/strict";
-import { liveHubState, onLiveResync, subscribeLive } from "@/lib/live-hub";
+import { liveHubState, onLiveResync, setLiveMetricsDowngradeMs, subscribeLive } from "@/lib/live-hub";
 import { prependBeat } from "@/lib/heartbeat-log";
 
 const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
 const encode = (value) => new TextEncoder().encode(value);
+
+/** Install the SSE fetch double the hub tests read; returns the opened streams. */
+function installStreamFetch() {
+    const opened = [];
+    globalThis.fetch = async (url, init) => {
+        let controller;
+        const entry = { url, aborted: false, send: (frame) => controller.enqueue(encode(frame)) };
+        opened.push(entry);
+        init.signal.addEventListener("abort", () => {
+            entry.aborted = true;
+            controller.error(new Error("aborted"));
+        });
+        return new Response(
+            new ReadableStream({
+                start(c) {
+                    controller = c;
+                },
+            }),
+            { headers: { "Content-Type": "text/event-stream" } }
+        );
+    };
+    return opened;
+}
 
 test("views share one stream; metrics upgrade reopens it; last leaver closes it", async () => {
     const originalFetch = globalThis.fetch;
@@ -101,6 +124,97 @@ test("views share one stream; metrics upgrade reopens it; last leaver closes it"
         delete globalThis.document;
     }
 });
+
+/** Run a hub test with stubbed browser globals and SSE fetch, restoring after. */
+async function withHubEnv(fn) {
+    const originalFetch = globalThis.fetch;
+    globalThis.window = {};
+    globalThis.document = { hidden: false };
+    const opened = installStreamFetch();
+    const leave = [];
+    const sub = (subscriber) => {
+        const stop = subscribeLive(subscriber);
+        leave.push(stop);
+        return stop;
+    };
+    try {
+        await fn({ opened, sub });
+    } finally {
+        leave.forEach((fn) => fn());
+        setLiveMetricsDowngradeMs(3_000);
+        globalThis.fetch = originalFetch;
+        delete globalThis.window;
+        delete globalThis.document;
+    }
+}
+
+test("sibling mounts coalesce into one stream, opened with metrics from the start", () =>
+    withHubEnv(async ({ opened, sub }) => {
+        const snapshots = { roster: 0, metrics: 0 };
+        const make = (name, metrics) => ({
+            metrics,
+            snapshot: async () => {
+                snapshots[name]++;
+            },
+            event: () => {},
+            error: () => {},
+        });
+        sub(make("roster", false));
+        sub(make("metrics", true));
+        await tick(0);
+
+        assert.equal(opened.length, 1);
+        assert.equal(opened[0].url, "/api/v1/events");
+        assert.deepEqual(liveHubState(), { subscribers: 2, open: true, metrics: true });
+
+        opened[0].send('data: {"type":"ready"}\n\n');
+        await tick();
+        assert.deepEqual(snapshots, { roster: 1, metrics: 1 });
+    }));
+
+test("the stream drops metrics once the last metrics view leaves", () =>
+    withHubEnv(async ({ opened, sub }) => {
+        const make = (metrics) => ({ metrics, snapshot: async () => {}, event: () => {}, error: () => {} });
+        setLiveMetricsDowngradeMs(20);
+        const leaveMetrics = sub(make(true));
+        sub(make(false));
+        await tick(0);
+        assert.equal(opened.length, 1);
+        assert.equal(opened[0].url, "/api/v1/events");
+
+        leaveMetrics();
+        await tick(60);
+        assert.equal(opened[0].aborted, true);
+        assert.equal(opened.length, 2);
+        assert.equal(opened[1].url, "/api/v1/events?metrics=0");
+        assert.deepEqual(liveHubState(), { subscribers: 1, open: true, metrics: false });
+    }));
+
+test("a late joiner's first snapshot is aborted when it leaves", () =>
+    withHubEnv(async ({ opened, sub }) => {
+        let observed = null;
+        sub({ metrics: false, snapshot: async () => {}, event: () => {}, error: () => {} });
+        await tick(0);
+        opened[0].send('data: {"type":"ready"}\n\n');
+        await tick();
+
+        const leaveLate = sub({
+            metrics: false,
+            snapshot: (signal) =>
+                new Promise((_, reject) => {
+                    observed = signal;
+                    signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+                }),
+            event: () => {},
+            error: () => {},
+        });
+        await tick();
+        assert.equal(observed?.aborted, false);
+
+        leaveLate();
+        assert.equal(observed.aborted, true);
+        assert.equal(liveHubState().open, true);
+    }));
 
 test("live beats are prepended locally, deduplicated and capped", () => {
     const beats = [
