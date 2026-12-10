@@ -703,6 +703,10 @@
     --u: clamp(9px, min(1vw, 1.8vh), 40px);
     position: relative;
     display: grid;
+    /* minmax(0, …): without it the one column grows to the band's nowrap
+       verdict, so a long "N servers need a look: …" pushes the grid and
+       strip past the right edge of the screen instead of ellipsizing. */
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr) auto auto;
     gap: calc(var(--u) * 0.8);
     height: 100svh;
