@@ -165,6 +165,12 @@ Failure policy is consistent:
   cannot see the daemon), so a failed pass attaches `dockerError` and reuses the
   previous list with `dockerAt` at the last complete collection: the board shows
   "unavailable" or "containers as of Xm ago", never stale health as current.
+  A host with no Docker installed (no socket file at any discovery path, no
+  `docker` on `$PATH`, no `DOCKER_HOST`) is not failing: like a host without
+  `nvidia-smi` it sends an empty list without `dockerError` and no `docker`
+  collector error. A socket that does not answer, an explicit `DOCKER_HOST`, a
+  CLI that fails, or a daemon that answered earlier in the same run stays a
+  failure.
 - **Episodes, not ticks.** `collectorErrors` counts the first failure after a
   healthy period, so a permanently broken collector contributes one, not one per
   second; the count rises again only after recovery and a new failure.
@@ -196,10 +202,12 @@ back to `docker ps`; the agent only reads, never manipulating containers. The
 socket that answered last is remembered and tried first, a switch is logged
 once rather than every pass, and a host with no reachable daemon stops polling
 for five minutes after three consecutive failures instead of globbing
-`/run/user/*/docker.sock` every 10s. Per-container inspect metadata (start
-time, ports, health) is cached and re-read only when the list reports a state
-or health change, a restart, or every five minutes; uptime keeps counting from
-the cached start time, so caching never makes it stale.
+`/run/user/*/docker.sock` every 10s. A host with no Docker installed logs that
+once and looks again every ten minutes, so Docker installed later appears
+without a restart. Per-container inspect metadata (start time, ports, health)
+is cached and re-read only when the list reports a state or health change, a
+restart, or every five minutes; uptime keeps counting from the cached start
+time, so caching never makes it stale.
 
 `superboard/mockagent` fabricates a demo fleet (healthy, hot, neglected,
 security-pending, GPU, blind-Docker, quiet, many-core) through the public API for
@@ -262,7 +270,7 @@ uplinks. The JSON inside is unchanged; the backend decodes gzip on
   },
   "updates": { "total": 41, "security": 6, "rebootRequired": true },
   "agent": {
-    "version": "1.8.4",
+    "version": "1.8.5",
     "uptime": 86400,
     "samplesDropped": 4,
     "failedPushes": 3,
@@ -306,6 +314,8 @@ are ordered, lossless lists; the server decides what to sum or show.
   archive at its real cadence; the server stays the clock authority.
 - **`dockerError` / `dockerAt`.** Why a container collection failed, and when
   the last _complete_ one ran, so a stale list looks old rather than current.
+  Absent on a host without Docker installed: its empty `docker` list means
+  "no Docker".
 - **`collectedAt`.** Live samples only: when `disk`, `gpu`, `updates` and
   `smart` last produced a good reading (RFC3339, seconds, UTC; a key is absent
   until its first success). Their values are cached between refreshes and kept
@@ -456,7 +466,7 @@ by the fleet.
 
 | Command                                                                                        | Purpose                                                                                                                                                       |
 | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `superboard version`                                                                           | Print the version (e.g. `superboard 1.8.4`). Release builds stamp it via `-ldflags`.                                                                          |
+| `superboard version`                                                                           | Print the version (e.g. `superboard 1.8.5`). Release builds stamp it via `-ldflags`.                                                                          |
 | `superboard check [--verbose]`                                                                 | Collect and push **once**, print the outcome, exit 0 on accept. `--verbose` prints the full payload. A fast diagnostic (1s CPU window), never a load average. |
 | `superboard install --server URL --token TOKEN [--interval SECS] [--insecure] [--config PATH]` | Write config, install the service, and start it. Must run as root; refuses to double-install.                                                                 |
 | `superboard uninstall [--config PATH]`                                                         | Stop and remove everything install created: service (or cron entry), buffer directory, and config. Must run as root.                                          |

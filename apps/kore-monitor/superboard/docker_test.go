@@ -370,7 +370,83 @@ func resetDockerFailuresForTest() {
 	dockerHealth.nextAttempt = time.Time{}
 	dockerHealth.lastErr = nil
 	dockerHealth.socket = ""
+	dockerHealth.missing = false
+	dockerHealth.seen = false
 	dockerHealth.mu.Unlock()
+}
+
+// isolateDockerDiscovery points every place the collector looks for Docker
+// (the system socket, the rootless paths, $DOCKER_HOST and the CLI on $PATH)
+// at dir, so a test sees only the Docker it builds there, not the dev box's.
+func isolateDockerDiscovery(t *testing.T, dir string) {
+	t.Helper()
+	oldSocket, oldGlob := defaultSocketPath, rootlessSocketGlob
+	defaultSocketPath = filepath.Join(dir, "docker.sock")
+	rootlessSocketGlob = filepath.Join(dir, "user", "*", "docker.sock")
+	t.Cleanup(func() { defaultSocketPath, rootlessSocketGlob = oldSocket, oldGlob })
+	t.Setenv("DOCKER_HOST", "") // restores the original after the test
+	os.Unsetenv("DOCKER_HOST")
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("PATH", dir)
+	resetDockerFailuresForTest()
+	t.Cleanup(resetDockerFailuresForTest)
+}
+
+// A host that never had Docker (services under systemd, no socket, no CLI)
+// reports an empty container list, the way a host without nvidia-smi reports
+// no GPU. It used to send "no docker access" forever, so the board showed
+// "Container check failing" on a perfectly healthy server.
+func TestCollectDockerReportsAHostWithoutDockerAsEmpty(t *testing.T) {
+	isolateDockerDiscovery(t, t.TempDir())
+	before := stats.dockerErrors.Load()
+
+	for pass := 1; pass <= dockerBackoffAfterFailures+1; pass++ {
+		containers, err := collectDocker()
+		if err != nil {
+			t.Fatalf("pass %d: a host without Docker must not be an error, got %v", pass, err)
+		}
+		if containers == nil || len(containers) != 0 {
+			t.Fatalf("pass %d: containers = %#v, want an empty, non-nil list", pass, containers)
+		}
+	}
+	if got := stats.dockerErrors.Load(); got != before {
+		t.Fatalf("docker collector errors went %d -> %d on a host without Docker", before, got)
+	}
+	if dockerAttemptDue() {
+		t.Fatal("a host without Docker must not rescan sockets and $PATH on every pass")
+	}
+}
+
+// Only "never installed" is quiet. Docker that is present but unreachable,
+// configured explicitly, or gone after this run saw it is still a failure.
+func TestCollectDockerStillFailsWhenDockerIsBrokenRatherThanAbsent(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, dir string)
+	}{
+		{"socket file with no daemon behind it", func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, "docker.sock"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"explicit DOCKER_HOST that does not exist", func(t *testing.T, dir string) {
+			t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(dir, "missing.sock"))
+		}},
+		{"daemon seen earlier in this run", func(t *testing.T, dir string) {
+			dockerNoteSuccess()
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			isolateDockerDiscovery(t, dir)
+			tc.setup(t, dir)
+			if _, err := collectDocker(); err == nil || !strings.Contains(err.Error(), "no docker access") {
+				t.Fatalf("err = %v, want a no docker access failure", err)
+			}
+		})
+	}
 }
 
 func TestDockerBacksOffAfterRepeatedFailures(t *testing.T) {

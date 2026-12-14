@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -20,7 +22,13 @@ import (
 // The agent only reads; it never creates, starts, or stops anything, which
 // is worth stating because the socket is root-equivalent and whoever audits
 // this will ask.
-const defaultSocketPath = "/var/run/docker.sock"
+//
+// The system socket and the rootless sockets under /run/user are vars, not
+// consts, only so tests can point discovery at a temp dir.
+var (
+	defaultSocketPath  = "/var/run/docker.sock"
+	rootlessSocketGlob = "/run/user/*/docker.sock"
+)
 
 // dockerCollectionWorkers bounds how many containers are inspected at once.
 // The per-request timeout is 10s and a pass used to walk containers
@@ -44,12 +52,15 @@ var dockerCollectionBudget = 20 * time.Second
 const dockerInspectRefreshInterval = 5 * time.Minute
 
 // Docker polling backs off when no daemon is reachable, the way gpuHealth
-// backs off from a broken nvidia-smi: a host without Docker otherwise globs
+// backs off from a broken nvidia-smi: otherwise discovery globs
 // /run/user/*/docker.sock and scans $PATH for the CLI every ten seconds
-// forever.
+// forever. A host with no Docker installed at all is not failing; like a
+// host without nvidia-smi it only waits dockerMissingRecheck before looking
+// again, so Docker installed later is picked up within minutes.
 const (
 	dockerBackoffAfterFailures = 3
 	dockerBackoffInterval      = 5 * time.Minute
+	dockerMissingRecheck       = 10 * time.Minute
 )
 
 // dockerHealth tracks consecutive failures, the current backoff and the
@@ -61,6 +72,12 @@ var dockerHealth = struct {
 	nextAttempt time.Time
 	lastErr     error
 	socket      string
+	// missing: the last pass found no Docker installed at all (no socket,
+	// no CLI). That is a host without Docker, not a failing collector.
+	missing bool
+	// seen: a daemon answered at least once in this run. Docker that then
+	// disappears is reported as a failure, never as "not installed".
+	seen bool
 }{}
 
 // dockerClientCache keeps one client (and with it one connection pool) per
@@ -154,6 +171,7 @@ func dockerNoteFailure(err error) {
 	defer dockerHealth.mu.Unlock()
 	dockerHealth.consecutive++
 	dockerHealth.lastErr = err
+	dockerHealth.missing = false
 	if dockerHealth.consecutive >= dockerBackoffAfterFailures {
 		dockerHealth.nextAttempt = time.Now().Add(dockerBackoffInterval)
 	}
@@ -165,7 +183,66 @@ func dockerNoteSuccess() {
 	dockerHealth.consecutive = 0
 	dockerHealth.nextAttempt = time.Time{}
 	dockerHealth.lastErr = nil
+	dockerHealth.missing = false
+	dockerHealth.seen = true
 	dockerHealth.mu.Unlock()
+}
+
+// dockerNoteMissing handles a host with no Docker installed: not a failure,
+// so no error counter and no dockerError, but discovery waits
+// dockerMissingRecheck before globbing sockets and scanning $PATH again. The
+// first such pass is logged once, so the journal says why there are no
+// containers.
+func dockerNoteMissing() {
+	dockerHealth.mu.Lock()
+	first := !dockerHealth.missing
+	dockerHealth.consecutive = 0
+	dockerHealth.lastErr = nil
+	dockerHealth.missing = true
+	dockerHealth.nextAttempt = time.Now().Add(dockerMissingRecheck)
+	dockerHealth.mu.Unlock()
+
+	stats.recordCollectorRecovered("docker")
+	if first {
+		log.Printf("docker: not installed (no socket, no CLI), checking again every %s", dockerMissingRecheck)
+	}
+}
+
+// dockerKnownMissing reports whether the last pass found no Docker installed.
+func dockerKnownMissing() bool {
+	dockerHealth.mu.Lock()
+	defer dockerHealth.mu.Unlock()
+	return dockerHealth.missing
+}
+
+// errDockerCLIMissing is collectDockerPS's answer when there is no docker
+// binary on $PATH at all, as opposed to a CLI that is there but fails.
+var errDockerCLIMissing = errors.New("docker CLI not installed")
+
+// dockerNotInstalled reports whether a failed pass means this host has no
+// Docker at all: no file at any discovery path and no CLI on $PATH. A socket
+// file that exists but does not answer, an explicit DOCKER_HOST (configuration
+// says Docker should be there) and a daemon this run has already seen all
+// stay failures: Docker that is broken or vanished is news, Docker that was
+// never installed is not.
+func dockerNotInstalled(explicit bool, psErr error) bool {
+	if explicit || !errors.Is(psErr, errDockerCLIMissing) {
+		return false
+	}
+	dockerHealth.mu.Lock()
+	seen := dockerHealth.seen
+	dockerHealth.mu.Unlock()
+	if seen {
+		return false
+	}
+	for _, socketPath := range dockerSocketPaths() {
+		// Lstat, not Stat: a dangling symlink is leftover configuration,
+		// which is worth reporting rather than calling the host Docker-free.
+		if _, err := os.Lstat(socketPath); !errors.Is(err, fs.ErrNotExist) {
+			return false
+		}
+	}
+	return true
 }
 
 // dockerBackedOffError reports the cached reason while polling is paused.
@@ -206,7 +283,7 @@ func dockerSocketPaths() []string {
 			paths = append(paths, rootless)
 		}
 	}
-	if matches, err := filepath.Glob("/run/user/*/docker.sock"); err == nil {
+	if matches, err := filepath.Glob(rootlessSocketGlob); err == nil {
 		paths = append(paths, matches...)
 	}
 
@@ -588,11 +665,17 @@ func (c *dockerClient) get(ctx context.Context, path string, out any) error {
 //
 // No stats streaming in v1: per-container CPU/mem needs the stats endpoint
 // held open per container, which is heavier on both ends.
+//
+// A host with no Docker installed at all returns an empty list and no error:
+// "no Docker" is a fact about the host, like no GPU, not a failing check.
 func collectDocker() ([]Container, error) {
 	if !dockerAttemptDue() {
-		// No daemon answered the last few passes: don't glob
-		// /run/user/*/docker.sock or scan $PATH for the CLI every 10s on a
-		// host that has no Docker. The cached reason is still reported.
+		// No daemon answered the last few passes, or the host has no
+		// Docker: don't glob /run/user/*/docker.sock or scan $PATH for the
+		// CLI every 10s. A failure keeps reporting its cached reason.
+		if dockerKnownMissing() {
+			return []Container{}, nil
+		}
 		return nil, dockerBackedOffError()
 	}
 
@@ -604,8 +687,9 @@ func collectDocker() ([]Container, error) {
 	// with Docker skips the glob and the $PATH scan entirely. DOCKER_HOST
 	// is explicit configuration: when it is set, discovery (which returns
 	// exactly that path) stays authoritative.
+	_, explicit := os.LookupEnv("DOCKER_HOST")
 	skipPath := ""
-	if _, explicit := os.LookupEnv("DOCKER_HOST"); !explicit {
+	if !explicit {
 		if preferred := dockerPreferredSocket(); preferred != "" {
 			skipPath = preferred
 			containers, err := collectDockerSocket(preferred)
@@ -658,6 +742,11 @@ func collectDocker() ([]Container, error) {
 		dockerClearSocket()
 		stats.recordCollectorRecovered("docker")
 		return containers, nil
+	}
+	if dockerNotInstalled(explicit, err) {
+		dockerClearSocket()
+		dockerNoteMissing()
+		return []Container{}, nil
 	}
 	errs = append(errs, fmt.Sprintf("docker ps: %v", err))
 
@@ -837,8 +926,11 @@ const dockerPSFormat = "{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}|{{.
 // is exotic but the CLI knows where to look (DOCKER_HOST, contexts).
 func collectDockerPS() ([]Container, error) {
 	path, err := exec.LookPath("docker")
+	if errors.Is(err, exec.ErrNotFound) {
+		return nil, errDockerCLIMissing
+	}
 	if err != nil {
-		return nil, fmt.Errorf("docker CLI not installed")
+		return nil, fmt.Errorf("docker CLI: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

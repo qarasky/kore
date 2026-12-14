@@ -112,7 +112,7 @@ The desk board (`/superboard`) card:
 ```
 ┌───────────────────────────────────────────────────────────────┐
 │ ⬢ web-01 ↗                            ● Host up               │
-│   uptime 11d · agent 1.8.4 · backup 0.3.5   Updated 2s ago    │
+│   uptime 11d · agent 1.8.5 · backup 0.3.5   Updated 2s ago    │
 │                                portal: last backup 3h ago     │
 │                                harbor: last backup 2h ago     │
 │                                                               │
@@ -271,7 +271,9 @@ The right side of a row carries the failing state (`running · unhealthy`,
 `restarting`, `dead`) or, for a healthy row, the live CPU/memory reading. When
 the agent cannot reach Docker at all, the section stays and says so, with how
 old the last successful collection is. A card with no running containers and no
-error shows no container section at all.
+error shows no container section at all. That includes a host without Docker
+installed: from agent 1.8.5 it reports an empty list instead of an error, so
+neither the card nor the kiosk shows "Container check failing" for it.
 
 ## Hosted websites
 
